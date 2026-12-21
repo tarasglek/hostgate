@@ -49,13 +49,50 @@ rb-allowlist \
 ## Tools
 
 - `hostgate-attach`: load `hostgate.bpf.o`, pin prog and maps, attach to a cgroup
-  (`-A` pins only, `-e 0|1` initial enforce).
-- `hostgate-load-list PINDIR FILE`: sync the map from the list.
-- `hostgate-ctl PINDIR stat | enforce 0|1`: counters, kill switch (`enforce 0` = pass all).
+  (`-A` pins only, `-e 0|1` enforce, `-m 0|1|2|3` mode, `-l MASK` log mask). It always writes
+  enforce, mode and mask (defaults `-e 1 -m 1 -l trunc`); it refuses a pinned map of another
+  shape (see Upgrade).
+- `hostgate-load-list PINDIR FILE`: sync the map from the list, then `enforce=1`. It does not touch mode or mask.
+- `hostgate-ctl PINDIR stat | enforce 0|1 | mode 0|1|2|3 | log MASK`: counters, kill switch
+  (`enforce 0` = pass all), split-segment mode, event mask. `stat` ends with `enforce`, `mode`, `log 0x..`.
+  MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`.
+- `hostgate-log [PINDIR]`: one JSON line per event on stdout (`deploy/systemd/hostgate-log.service`).
 - `hostgate-canary HOST:PORT`: connects with an unknown name and fails if it gets an answer.
 
 Note: with `enforce 0` nothing is dropped, but the program cannot see the name of
 connections it lets through, so there is no meaningful "count only" mode.
+
+## Split first segments (mode, log)
+
+A first segment that ends before the SNI / Host (a Chrome post-quantum hello is ~1.7 kB, MSS 1452;
+a request split across segments) cannot be judged on the listener and passes (`pass_trunc`). With
+`mode >= 1` the program keeps the bytes of such a flow (LRU map, 256 flows, up to 4096 bytes or 4
+segments) and judges the joined bytes on the accepted socket; the verdict is stored in the socket.
+Caddy has already accepted the connection, so a denied flow is held by Caddy until its own timeout.
+
+| mode | split first segment |
+|---|---|
+| 0 | passes unjudged (log only) |
+| 1 | shadow: judged, counted (`drop_name`, `pass_ok2`, ...) and logged, nothing dropped |
+| 2 | dropped from the segment that completes a denied name (`drop_flow` for the rest), fail open at the limits |
+| 3 | also dropped at the limits (`drop_trunc`: 4096 bytes or 4 segments without a name) |
+
+`enforce 0` overrides the mode: nothing is dropped. Verdicts, in bit order of the log mask:
+`pass_other pass_syn drop_empty pass_ok drop_name drop_nosni drop_notls drop_nothttp pass_trunc pass_nohost
+pass_ok2 drop_ooo drop_trunc drop_flow`. `trunc` = bits 4-8, 10-12 (0x1df0); a bit set writes one event to the
+ring buffer for every such verdict. In shadow mode a `drop_*` event at stage 1 is a would-drop.
+
+`hostgate-log` prints, per event:
+`{"t":1734800000,"src":"203.0.113.9","sport":45880,"dport":443,"verdict":"pass_ok2","stage":1,"segs":2,"plen":1440,"len":1646,"rec":1646,"hs":1642,"hex":"160301..."}`
+`stage` 0 = judged on the first segment, 1 = on the reassembled bytes; `segs` = segments joined; `plen` = payload of
+the first segment; `len` = bytes in `hex` (at most 4096); `rec`/`hs` = TLS record and handshake length (port 443 only).
+`hex` is the raw hello or request head. Join to Caddy's access log on `src`+`sport` = `remote_ip`+`remote_port`.
+Events are lost when the 256 kB buffer is full; nothing else happens.
+
+Upgrade: the maps `stats` and `scratch` changed size and the pending-flow, socket and event maps are new. On the first
+run with this object `hostgate-attach` fails naming each incompatible pin. Remove them once and restart
+(counters reset; `names` and `cfg` are compatible, so the allowlist survives):
+`rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch`, then `systemctl restart reverse-bin hostgate-log`.
 
 ## Build and test
 
@@ -64,9 +101,9 @@ connections it lets through, so there is no meaningful "count only" mode.
 - Daemon integration test: `test/integration.sh bin/rb-allowlist`
 - Kernel tools: `make -C hostgate` (clang, libbpf static)
 - Kernel tests run as root in a KVM VM with the host kernel:
-  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e`
+  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl`
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
-- systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`).
+- systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).
   Kill switch: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (until the next list change or restart).
 
 ## License
