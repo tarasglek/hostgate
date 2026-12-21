@@ -11,4 +11,6 @@ echo "=== hostgate-vm boot: $(uname -r) test=$T"
 cd /tests
 sh /tests/$T.sh 2>&1
 echo "=== hostgate-vm done rc=$?"
+# poweroff -f does not wait for the console tty to send its buffer: a long log lost its tail. tcdrain blocks until it is out.
+python3 -c "import termios; termios.tcdrain(1)"
 poweroff -f
