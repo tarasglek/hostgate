@@ -1,0 +1,16 @@
+{
+	email admin@example.test
+}
+(common) {
+	encode gzip
+}
+https://blog.example.test:443, www.example.test {
+	import common
+	reverse_proxy 127.0.0.1:8080
+}
+*.dev.example.test {
+	respond "dev"   # comment { not a block
+}
+:8443 {
+	respond "x"
+}

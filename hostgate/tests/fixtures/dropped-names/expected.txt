@@ -1,0 +1,9 @@
+      5 scan.invalid
+      3 203.0.113.5
+      2 shop.example.test  allow:hosts.2026-11
+      1 (none)
+      1 api.dev.example.test  caddy:Caddyfile
+      1 blog.example.test  caddy:Caddyfile
+      1 q"\x\x01.example.test
+      1 www.example.test  allow:hosts.2026-11 allow:hosts caddy:Caddyfile
+8 dropped names, 15 events, 4 flagged as real apps

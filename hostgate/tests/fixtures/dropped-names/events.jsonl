@@ -1,0 +1,17 @@
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "scan.invalid"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40001, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "scan.invalid"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40002, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "scan.invalid"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40003, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "scan.invalid"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40004, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "scan.invalid"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 41000, "dport": 80, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "203.0.113.5"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 41001, "dport": 80, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "203.0.113.5"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 41002, "dport": 80, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "203.0.113.5"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "shop.example.test"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "shop.example.test"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 80, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "blog.example.test"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": ""}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "q\"\\x\u0001.example.test"}
+{"t": 1, "src": "198.51.100.8", "sport": 42000, "dport": 443, "verdict": "drop_name", "stage": 1, "segs": 2, "plen": 1440, "len": 85, "hex": "16030100500100004c0303000000000000000000000000000000000000000000000000000000000000000000000613011302c02b0100001d0000001900170000146170692e6465762e6578616d706c652e74657374"}
+Dec 21 20:00:00 host hostgate-log[123]: {"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "drop_name", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "www.example.test"}
+{"t": 1797877891, "src": "198.51.100.7", "sport": 40000, "dport": 443, "verdict": "pass_ok2", "stage": 0, "segs": 1, "plen": 517, "len": 0, "name": "ok.example.test"}
+hostgate-log: some stderr line
