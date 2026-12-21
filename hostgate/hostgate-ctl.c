@@ -5,7 +5,8 @@
  *        hostgate-ctl <pindir> mode 0|1|2|3  set tcfg[0]: 0 log only, 1 shadow (judge follow-up segments, drop nothing),
  *                                            2 drop on a name verdict, 3 also drop at the limits
  *        hostgate-ctl <pindir> log MASK      set tcfg[1], the verdicts written to the event ring buffer. MASK is
- *                                            all | trunc | none | a number (0x.. ok) | verdict names joined by ',' or '|'
+ *                                            all | trunc | none | a number (0x.. ok) | verdict names joined by ',' or '|';
+ *                                            NAME = stage 0 (listener), f:NAME = stage 1 (follow-up); bits 0-15 / 16-31
  *
  * Raw bpf(2) syscalls, no libbpf. exit 0 ok, 1 bpf/IO error, 2 usage.
  */
@@ -94,7 +95,9 @@ int main(int argc, char **argv)
 		printf("enforce %u\n", e);
 		uint32_t mode, mask;
 		if (tcfg_op(argv[1], BPF_MAP_LOOKUP_ELEM, 0, &mode) || tcfg_op(argv[1], BPF_MAP_LOOKUP_ELEM, 1, &mask)) return 1;
-		printf("mode %u\nlog 0x%x\n", mode, mask);
+		printf("mode %u\nlog 0x%x ", mode, mask);
+		print_mask_names(stdout, mask);
+		putchar('\n');
 		return 0;
 	}
 	if (argc == 4 && !strcmp(argv[2], "mode") && argv[3][0] >= '0' && argv[3][0] <= '3' && !argv[3][1]) {

@@ -12,20 +12,20 @@ def attach(*a):
     r = subprocess.run((ATT + ' ' + ' '.join(a)).split(), capture_output=True)
     return r.returncode, (r.stdout + r.stderr).decode()
 def tcfg(): m = Map.get('tcfg'); return tuple(struct.unpack('<I', m.idx_lookup(i, bytes(4)))[0] for i in (0, 1))
-TRUNC = 0x1df0
+TRUNC = 0x1df00100
 
 # ---------- attach: defaults and -m / -l ----------
 # intent: with no -m/-l the program is attached in shadow mode (1) with the trunc mask, so a bare hostgate-attach is useful
 rc, out = attach('-e 0'); check('attach without -m/-l: ok', rc == 0, out)
-check('attach defaults: mode 1, mask 0x1df0 (drop_name..drop_nothttp, pass_trunc, pass_ok2, drop_ooo, drop_trunc), enforce 0', tcfg() == (1, TRUNC) and enforce() == 0, (tcfg(), enforce()))
+check('attach defaults: mode 1, mask 0x1df00100 (stage-0 pass_trunc; stage-1 drop_name..drop_nothttp, pass_trunc, pass_ok2, drop_ooo, drop_trunc), enforce 0', tcfg() == (1, TRUNC) and enforce() == 0, (tcfg(), enforce()))
 # intent: -m/-l are written exactly as given; named lists and numbers both work
-rc, out = attach('-e 0 -m 3 -l all'); check('attach -m 3 -l all', rc == 0 and tcfg() == (3, 0x3fff), (rc, tcfg(), out))
+rc, out = attach('-e 0 -m 3 -l all'); check('attach -m 3 -l all', rc == 0 and tcfg() == (3, 0x3fff3fff), (rc, tcfg(), out))
 rc, out = attach('-e 0 -m 0 -l none'); check('attach -m 0 -l none', rc == 0 and tcfg() == (0, 0), (rc, tcfg(), out))
 rc, out = attach('-e 0 -m 2 -l pass_trunc,drop_name'); check('attach -m 2 -l pass_trunc,drop_name', rc == 0 and tcfg() == (2, 0x110), (rc, tcfg(), out))
 rc, out = attach('-e 0 -l 0x30'); check('attach -l 0x30, no -m: mode back to the default 1 (attach always writes)', rc == 0 and tcfg() == (1, 0x30), (rc, tcfg(), out))
 # intent: a bad option is a usage error (rc 2) that changes nothing
 before = tcfg()
-for bad in ('-m 4', '-m x', '-l bogus', '-l 0x10000', '-l ""'):
+for bad in ('-m 4', '-m x', '-l bogus', '-l 0x40000000', '-l f:bogus', '-l f:', '-l ""'):
     rc, out = attach('-e 0 ' + bad); check('attach %s: usage error, tcfg unchanged' % bad, rc == 2 and tcfg() == before, (rc, tcfg(), out))
 
 # ---------- ctl: mode, log, stat ----------
@@ -34,21 +34,22 @@ for m in (0, 1, 2, 3):
     rc, out = ctl('mode', str(m)); check('ctl mode %d' % m, rc == 0 and tcfg()[0] == m and out == 'mode %d\n' % m, (rc, tcfg(), out))
 for arg in ('4', '-1', 'x', '12', ''):
     t0 = tcfg(); rc, out = ctl('mode', arg); check("ctl mode '%s': rc 2, unchanged" % arg, rc == 2 and tcfg() == t0, (rc, out))
-for arg, want in (('all', 0x3fff), ('none', 0), ('trunc', TRUNC), ('0x10', 0x10), ('272', 0x110), ('drop_name,pass_trunc', 0x110),
-                  ('drop_name|pass_ok2', 0x410), ('pass_trunc,0x1', 0x101), ('pass_other,drop_flow', 0x2001)):
+for arg, want in (('all', 0x3fff3fff), ('none', 0), ('trunc', TRUNC), ('0x10', 0x10), ('272', 0x110), ('drop_name,pass_trunc', 0x110),
+                  ('drop_name|pass_ok2', 0x410), ('pass_trunc,0x1', 0x101), ('pass_other,drop_flow', 0x2001),
+                  ('f:drop_name', 0x100000), ('drop_name,f:drop_name', 0x100010), ('f:pass_other|f:drop_flow', 0x20010000), ('f:pass_trunc,pass_trunc', 0x1000100)):
     rc, out = ctl('log', arg); check('ctl log %s -> 0x%x' % (arg, want), rc == 0 and tcfg()[1] == want and out == 'log 0x%x\n' % want, (rc, tcfg(), out))
-for arg in ('bogus', 'drop_name,bogus', '0x4000', '', ','):
+for arg in ('bogus', 'drop_name,bogus', '0x4000', '0x40000000', 'f:bogus', 'f:', 'F:drop_name', 'f:f:drop_name', '', ','):
     t0 = tcfg(); rc, out = ctl('log', arg); check("ctl log '%s': rc 2, unchanged" % arg, rc == 2 and tcfg() == t0, (rc, out))
 ctl('mode', '2'); ctl('log', 'trunc'); rc, out = ctl('enforce', '1')
 check('ctl enforce still works and leaves mode and mask alone', rc == 0 and enforce() == 1 and tcfg() == (2, TRUNC), (rc, enforce(), tcfg()))
 rc, out = ctl('stat'); L = out.strip().split('\n')
-check('ctl stat prints all 14 counters then enforce, mode, log', rc == 0 and [l.split()[0] for l in L[:14]] == STAT_NAMES and L[14:] == ['enforce 1', 'mode 2', 'log 0x1df0'], out)
+check('ctl stat prints all 14 counters then enforce, mode, log', rc == 0 and [l.split()[0] for l in L[:14]] == STAT_NAMES and L[14:] == ['enforce 1', 'mode 2', 'log 0x1df00100 pass_trunc,f:drop_name,f:drop_nosni,f:drop_notls,f:drop_nothttp,f:pass_trunc,f:pass_ok2,f:drop_ooo,f:drop_trunc'], out)
 rc, out = ctl('enforce', '0'); ctl('mode', '1')
 
 # ---------- load-list must not touch mode or mask ----------
 # intent: hostgate-load-list sets enforce=1 only; the reverse-bin drop-in relies on mode and mask surviving it
 write_names([A]); ctl('mode', '3'); ctl('log', 'all'); rc, out = load_list()
-check('hostgate-load-list sets enforce=1 and leaves mode 3 / mask all', rc == 0 and enforce() == 1 and tcfg() == (3, 0x3fff), (rc, enforce(), tcfg(), out))
+check('hostgate-load-list sets enforce=1 and leaves mode 3 / mask all', rc == 0 and enforce() == 1 and tcfg() == (3, 0x3fff3fff), (rc, enforce(), tcfg(), out))
 
 # ---------- attach refuses an incompatible pin ----------
 # intent: a pin of another shape (here: the old 10-entry stats map) makes attach fail loudly, naming the pin, before it changes anything;
@@ -79,8 +80,8 @@ check('hostgate-log without a pinned events map: rc 1 and a message', r.returnco
 # ---------- shadow mode: nothing dropped, would-drop event, JSON line ----------
 sh('ip link set lo mtu 1492'); lo_gso(0)
 srv = start_server()
-rc, out = attach('-e 0 -m 1 -l drop_name,pass_trunc,pass_ok2'); write_names([A]); rc, out2 = load_list()
-check('setup: shadow mode, enforce 1, log drop_name,pass_trunc,pass_ok2', rc == 0 and enforce() == 1 and tcfg() == (1, 0x510), (rc, tcfg(), out2))
+rc, out = attach('-e 0 -m 1 -l trunc'); write_names([A]); rc, out2 = load_list()
+check('setup: shadow mode, enforce 1, log trunc', rc == 0 and enforce() == 1 and tcfg() == (1, TRUNC), (rc, tcfg(), out2))
 lg = start_log()
 pq = mk.ext(51, mk.u16(1216 + 32 + 8) + b'\x11\xec' + mk.u16(1216) + os.urandom(1216) + b'\x00\x1d' + mk.u16(32) + os.urandom(32))
 def chrome(name): return mk.hello([pq, mk.ext(21, bytes(300)), mk.sni_ext(name)])
@@ -106,6 +107,17 @@ check('hostgate-log JSON: src, sport (client local port), dport, verdict, stage,
       and d.get('segs') == 2 and U.encode().hex() in d.get('hex', '') and d.get('hex', '').startswith('160301') and d.get('len') == len(d.get('hex', '')) // 2 and d.get('rec') == len(chrome(U)) - 5, {k: v for k, v in d.items() if k != 'hex'})
 p0 = [x for x in ev if x['verdict'] == 'pass_trunc' and x['sport'] == lp] if ev else []
 check('hostgate-log JSON: the stage-0 pass_trunc event of the same flow (first segment only)', len(p0) == 1 and p0[0]['stage'] == 0 and p0[0]['segs'] == 1 and p0[0]['plen'] == 1440 and p0[0]['len'] == 1440, p0 and {k: v for k, v in p0[0].items() if k != 'hex'})
+# intent: under the default mask `trunc` a stage-0 (listener) drop_name is NOT logged (~95k/day on a busy host) while a follow-up drop_name is.
+# The ring buffer is ordered: once the follow-up event of the later flow has arrived, an event of the earlier listener drop would be there too.
+got0, lp0, sd0 = conn([mk.hello([mk.sni_ext(U)])]); got, lp, sd = conn([chrome(U)]); ev = wait_event(lambda x: x['verdict'] == 'drop_name' and x['sport'] == lp and x['stage'] == 1)
+check('trunc mask: listener drop_name counted (retransmits count again) and dropped but not logged; follow-up drop_name logged', got0 == b'' and sd0.get('drop_name', 0) >= 1 and ev is not None
+      and not [x for x in events() if x['sport'] == lp0], (got0[:10], fmt_d(sd0), [x for x in events() if x['sport'] == lp0]))
+# intent: adding the stage-0 name to the mask (NAME, not f:NAME) turns the listener drop_name events on; f:NAME alone leaves them off
+ctl('log', 'drop_name'); got0, lp0, sd0 = conn([mk.hello([mk.sni_ext(U)])]); ev = wait_event(lambda x: x['verdict'] == 'drop_name' and x['sport'] == lp0 and x['stage'] == 0)
+check('log drop_name: listener drop_name logged at stage 0', ev is not None)
+ctl('log', 'f:drop_name'); got0, lp0, sd0 = conn([mk.hello([mk.sni_ext(U)])]); got, lp, sd = conn([chrome(U)]); ev = wait_event(lambda x: x['verdict'] == 'drop_name' and x['sport'] == lp and x['stage'] == 1)
+check('log f:drop_name: follow-up logged, listener not', ev is not None and not [x for x in events() if x['sport'] == lp0])
+ctl('log', 'trunc')
 # intent: an allowed split hello is judged pass_ok2 and logged; a split request with an unknown Host is served in shadow mode and logged
 got, lp, sd = conn([chrome(A)]); ev = wait_event(lambda x: x['verdict'] == 'pass_ok2' and x['sport'] == lp)
 check('shadow: allowed split hello served, pass_ok2 event', len(got) > 0 and sd.get('pass_ok2') == 1 and ev is not None, fmt_d(sd))

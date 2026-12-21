@@ -54,8 +54,8 @@ rb-allowlist \
   shape (see Upgrade).
 - `hostgate-load-list PINDIR FILE`: sync the map from the list, then `enforce=1`. It does not touch mode or mask.
 - `hostgate-ctl PINDIR stat | enforce 0|1 | mode 0|1|2|3 | log MASK`: counters, kill switch
-  (`enforce 0` = pass all), split-segment mode, event mask. `stat` ends with `enforce`, `mode`, `log 0x..`.
-  MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`.
+  (`enforce 0` = pass all), split-segment mode, event mask. `stat` ends with `enforce`, `mode`, `log 0x.. names` (stage-1 names with `f:`).
+  MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`; `NAME` = stage 0 (listener), `f:NAME` = stage 1 (follow-up).
 - `hostgate-log [PINDIR]`: one JSON line per event on stdout (`deploy/systemd/hostgate-log.service`).
 - `hostgate-canary HOST:PORT`: connects with an unknown name and fails if it gets an answer.
 
@@ -77,9 +77,12 @@ Caddy has already accepted the connection, so a denied flow is held by Caddy unt
 | 2 | dropped from the segment that completes a denied name (`drop_flow` for the rest), fail open at the limits |
 | 3 | also dropped at the limits (`drop_trunc`: 4096 bytes or 4 segments without a name) |
 
-`enforce 0` overrides the mode: nothing is dropped. Verdicts, in bit order of the log mask:
+`enforce 0` overrides the mode: nothing is dropped. Log mask `tcfg[1]`: bits 0-15 = stage-0 (listener) verdicts, bits 16-31 = stage-1 (follow-up) verdicts; `emit()` tests
+bit `verdict + 16 * stage`. `all` = both halves (0x3fff3fff), `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
+busy host, so the default `trunc` = 0x1df00100 logs only stage-0 `pass_trunc` and, at stage 1, `drop_name drop_nosni drop_notls
+drop_nothttp pass_trunc pass_ok2 drop_ooo drop_trunc`. Verdicts, in bit order of each half:
 `pass_other pass_syn drop_empty pass_ok drop_name drop_nosni drop_notls drop_nothttp pass_trunc pass_nohost
-pass_ok2 drop_ooo drop_trunc drop_flow`. `trunc` = bits 4-8, 10-12 (0x1df0); a bit set writes one event to the
+pass_ok2 drop_ooo drop_trunc drop_flow`. A set bit writes one event to the
 ring buffer for every such verdict. In shadow mode a `drop_*` event at stage 1 is a would-drop.
 
 `hostgate-log` prints, per event:
@@ -93,6 +96,7 @@ Upgrade: the maps `stats` and `scratch` changed size and the pending-flow, socke
 run with this object `hostgate-attach` fails naming each incompatible pin. Remove them once and restart
 (counters reset; `names` and `cfg` are compatible, so the allowlist survives):
 `rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch`, then `systemctl restart reverse-bin hostgate-log`.
+`tcfg` keeps its definition, but the meaning of `tcfg[1]` changed (two halves); `hostgate-attach` always rewrites it, so no pin removal is needed.
 
 ## Build and test
 

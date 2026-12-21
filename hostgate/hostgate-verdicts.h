@@ -2,6 +2,7 @@
 #ifndef HOSTGATE_VERDICTS_H
 #define HOSTGATE_VERDICTS_H
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,11 +12,16 @@ static const char *const names[] = {
 	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow",
 };
 #define NST (sizeof names / sizeof *names)
-/* default mask of `trunc` (and of hostgate-attach -l): every verdict that follows a truncated first segment or is a name drop */
-#define LOG_TRUNC ((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12))
-#define LOG_ALL ((1u << NST) - 1)
+/* The log mask tcfg[1] has two halves: bits 0-15 = stage 0 (listener, first segment) verdicts, bits 16-31 = stage 1 (follow-up segments).
+ * emit() tests bit (verdict + 16*stage). Stage-0 drop_name & co. are ~95k events/day on a busy host: never in the default. */
+#define LOG_STAGE1 16
+#define LOG_HALF ((1u << NST) - 1)
+#define LOG_ALL (LOG_HALF | (LOG_HALF << LOG_STAGE1))
+/* default mask of `trunc` (and of hostgate-attach -l): stage-0 pass_trunc + at stage 1 every name drop, pass_trunc, pass_ok2, drop_ooo, drop_trunc (0x1df00100) */
+#define LOG_TRUNC ((1u << 8) | (((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12)) << LOG_STAGE1))
 
-/* parse a log mask; returns 0 and sets *out, or -1 */
+/* parse a log mask: all | trunc | none | number | verdict names joined by , or |. NAME = stage 0, f:NAME = stage 1 (follow-up).
+ * Returns 0 and sets *out, or -1. */
 static inline int parse_mask(const char *arg, uint32_t *out)
 {
 	char *buf = strdup(arg), *save = NULL, *tok;
@@ -26,14 +32,16 @@ static inline int parse_mask(const char *arg, uint32_t *out)
 	if (!strcmp(arg, "trunc")) { *out = LOG_TRUNC; free(buf); return 0; }
 	if (!strcmp(arg, "none")) { *out = 0; free(buf); return 0; }
 	for (tok = strtok_r(buf, ",|", &save); tok; tok = strtok_r(NULL, ",|", &save)) {
-		unsigned i;
+		unsigned i, sh = 0;
+		const char *n = tok;
 		ntok++;
+		if (!strncmp(n, "f:", 2)) { sh = LOG_STAGE1; n += 2; }
 		for (i = 0; i < NST; i++)
-			if (!strcmp(tok, names[i])) { m |= 1u << i; break; }
+			if (!strcmp(n, names[i])) { m |= 1u << (i + sh); break; }
 		if (i == NST) {
 			char *e;
 			unsigned long v = strtoul(tok, &e, 0);
-			if (!*tok || *e || v > LOG_ALL) { free(buf); return -1; }
+			if (!*tok || *e || (v & ~(unsigned long)LOG_ALL)) { free(buf); return -1; }
 			m |= (uint32_t)v;
 		}
 	}
@@ -41,6 +49,18 @@ static inline int parse_mask(const char *arg, uint32_t *out)
 	if (!ntok) return -1;
 	*out = m;
 	return 0;
+}
+
+/* print a mask as names, stage 1 with the f: prefix ("-" if empty) */
+static inline void print_mask_names(FILE *f, uint32_t m)
+{
+	int first = 1;
+	for (unsigned i = 0; i < 2 * NST; i++)
+		if ((m >> (i < NST ? i : i - NST + LOG_STAGE1)) & 1) {
+			fprintf(f, "%s%s%s", first ? "" : ",", i < NST ? "" : "f:", names[i % NST]);
+			first = 0;
+		}
+	if (first) fputc('-', f);
 }
 
 

@@ -73,7 +73,8 @@ struct {
 } scratch SEC(".maps");
 
 /* tcfg[0]: 0 = truncated first segments pass unjudged (old behaviour), 1 = shadow: judge follow-up segments, count and log, drop nothing,
- * 2 = drop on a name verdict, fail open at the limits, 3 = also drop at the limits. tcfg[1]: bit mask of verdicts to log to `events`. */
+ * 2 = drop on a name verdict, fail open at the limits, 3 = also drop at the limits. tcfg[1]: bit mask of verdicts to log to `events`:
+ * bits 0-15 = stage 0 (listener) verdicts, bits 16-31 = stage 1 (follow-up) verdicts, bit r + 16 * stage. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 2);
@@ -330,7 +331,7 @@ static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage)
 {
 	__u32 sz;
 
-	if (!((tget(1) >> r) & 1))
+	if (!((tget(1) >> (r + (stage ? 16 : 0))) & 1))
 		return;
 	s->h.ts = bpf_ktime_get_ns();
 	s->h.verdict = r;
