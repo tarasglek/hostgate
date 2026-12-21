@@ -1,6 +1,7 @@
 """Test server (NO TCP_DEFER_ACCEPT, plain listen()): ports 80/443 on 0.0.0.0 and ::. Counts accept() in /run/hostgate/acc<port>.
 Port 80: HTTP/1.x keep-alive echo (replies 'ok <host> <len> <sha1(body)>'). Port 443: TLS (self-signed) with same handler,
-or if /run/hostgate/raw443 exists: raw mode (reads until 300ms quiet, replies 'RAW <n> <sha1>')."""
+or if /run/hostgate/raw443 exists: raw mode (reads until 300ms quiet, replies 'RAW <n> <sha1>'),
+or if /run/hostgate/hold443 exists: hold mode (never reads, closes on the peer's RST/FIN or after 30 s), so /proc/net/tcp rx_queue = bytes taken in order."""
 import socket, threading, ssl, hashlib, os, sys, time
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -42,6 +43,11 @@ def handle(c, port):
     try:
         c.settimeout(30)
         if port == 443:
+            if os.path.exists('/run/hostgate/hold443'):
+                import select
+                p = select.poll(); p.register(c, select.POLLRDHUP)
+                p.poll(30000)
+                return
             if os.path.exists('/run/hostgate/raw443'):
                 data = b''; c.settimeout(0.3)
                 try:

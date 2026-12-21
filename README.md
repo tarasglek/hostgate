@@ -117,7 +117,8 @@ run with this object `hostgate-attach` fails naming each incompatible pin. Remov
 - Daemon integration test: `test/integration.sh bin/rb-allowlist`
 - Kernel tools: `make -C hostgate` (clang, libbpf static)
 - Kernel tests run as root in a KVM VM with the host kernel:
-  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder`
+  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|fsm|fsm-mutants`
+  (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first)
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
 - Split-first-segment report (root): `hostgate/tools/trunc-report.py ACCESS_LOG [--since ...]`.
 - systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).
