@@ -66,7 +66,8 @@ connections it lets through, so there is no meaningful "count only" mode.
 - Kernel tests run as root in a KVM VM with the host kernel:
   `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e`
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
-- systemd units: `deploy/systemd/` (not yet run under systemd).
+- systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`).
+  Kill switch: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (until the next list change or restart).
 
 ## License
 

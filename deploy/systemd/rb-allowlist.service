@@ -1,27 +1,24 @@
-# rb-allowlist: watch reverse-bin apps + sites.d, publish /run/rb-allowlist/hosts, push to sinks.
-# Any error exits 1; systemd restarts it, which re-arms watches and re-pushes everything.
+# Publish the allowed host names and load them into hostgate. Any error: exit 1, systemd restarts.
+# hostgate-canary: an unknown Host must get no answer, else hostgate is not attached (exit 1).
 [Unit]
-Description=reverse-bin host name list publisher
-Wants=hostgate.service
-After=hostgate.service reverse-bin.service
+Description=reverse-bin host allowlist (hostgate)
+Wants=reverse-bin.service
+After=reverse-bin.service
 StartLimitIntervalSec=300
 StartLimitBurst=10
-# Set to the host's notifier template (open question in result.md):
-#OnFailure=notify-failure@%n.service
 
 [Service]
 User=rb-allowlist
 Group=rb-allowlist
 RuntimeDirectory=rb-allowlist
 RuntimeDirectoryMode=0755
-ExecStart=/usr/local/bin/rb-allowlist \
+ExecStart=/usr/local/lib/hostgate/rb-allowlist \
   --suffix-from /etc/default/reverse-bin \
   --app-dir /var/lib/reverse-bin/apps \
   --host-dir /etc/reverse-bin/sites.d \
   --list /run/rb-allowlist/hosts \
-  --exec "/usr/local/bin/hostgate-load-list /sys/fs/bpf/hostgate /run/rb-allowlist/hosts" \
-  --exec "/usr/local/bin/hostgate-canary 127.0.0.1:80" \
-  --exec "/usr/local/bin/rb-caddy-sink /run/rb-allowlist/hosts /run/rb-allowlist/hosts.caddy /etc/caddy/Caddyfile"
+  --exec "/usr/local/lib/hostgate/hostgate-load-list /sys/fs/bpf/hostgate /run/rb-allowlist/hosts" \
+  --exec "/usr/local/lib/hostgate/hostgate-canary 127.0.0.1:80"
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
