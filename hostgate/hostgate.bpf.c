@@ -24,7 +24,7 @@
 enum {
 	ST_PASS_OTHER, ST_PASS_SYN, ST_DROP_EMPTY, ST_PASS_OK, ST_DROP_NAME, ST_DROP_NOSNI,
 	ST_DROP_NOTLS, ST_DROP_NOTHTTP, ST_PASS_TRUNC, ST_PASS_NOHOST,
-	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_MAX
+	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_PASS_OOO, ST_MAX
 };
 
 /* event header; also the reassembly state of a pending flow. An event is this header followed by h.len bytes of buf. */
@@ -42,6 +42,9 @@ struct scratch {
 	struct hdr h;
 	__u8 buf[WIN + SEG];
 	__u8 key[KEYSZ];
+	/* out-of-order bytes that were passed to the kernel (shadow, or enforce 0): seq range [olo, ohi) if oset. The kernel queues them and
+	 * hands them to the socket once the hole is filled, without passing this hook again, so they can never be joined here. */
+	__u32 olo, ohi, oset;
 };
 
 struct {
@@ -120,6 +123,12 @@ static __always_inline int done(__u32 idx)
 	}
 	}
 	return 1;
+}
+
+static __always_inline int enforcing(void)
+{
+	__u32 z = 0, *e = bpf_map_lookup_elem(&cfg, &z);
+	return e && *e;
 }
 
 static __always_inline __u32 b8(struct scratch *s, __u32 i) { return s->buf[i & M]; }
@@ -351,7 +360,7 @@ int hostgate(struct __sk_buff *skb)
 	struct scratch *s;
 	struct fkey k = {};
 	__u64 n64;
-	__u32 hl, thl, poff, plen, n, port, z = 0, r, listen, mode = 0, seq, *fl, one = 1, two = 2;
+	__u32 hl, thl, poff, plen, n, port, z = 0, r, listen, mode = 0, seq, *fl, one = 1, two = 2, gap = 0;
 
 	if (!sk)
 		goto other;
@@ -431,25 +440,50 @@ int hostgate(struct __sk_buff *skb)
 		s->h.len = n;
 		s->h.plen = plen > 0xffff ? 0xffff : plen;
 		s->h.segs = 1;
+		s->oset = 0;
 	} else {
 		__u32 skip, take, len;
 
-		if (fl)		/* *fl == 2: judged, denied */
+		if (fl) {	/* *fl == 2: judged, denied. The event has no bytes (segs 0, len 0); plen = this segment's payload */
+			s = bpf_map_lookup_elem(&scratch, &z);
+			if (s) {
+				__builtin_memcpy(s->h.saddr, k.saddr, 16);
+				s->h.sport = k.sport;
+				s->h.dport = k.dport;
+				s->h.exp = seq + plen;
+				s->h.len = 0;
+				s->h.plen = plen > 0xffff ? 0xffff : plen;
+				s->h.segs = 0;
+				emit(s, ST_DROP_FLOW, 1);
+			}
 			return done(ST_DROP_FLOW);
+		}
 		s = bpf_map_lookup_elem(&pend, &k);
 		if (!s) {	/* first data segment was judged on the listener */
 			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
 			goto other;
 		}
 		skip = s->h.exp - seq;
-		if ((__s32)skip < 0) {
-			if (mode >= 2)
+		if ((__s32)skip < 0) {	/* a hole before this segment: the client retransmits in order */
+			__u32 end_ = seq + plen;
+
+			emit(s, ST_DROP_OOO, 1);	/* the event shows the pending state (segs, len): this segment is not joined */
+			if (mode >= 2 && enforcing())
 				return done(ST_DROP_OOO);
-			bump(ST_DROP_OOO);	/* shadow: the segment passes, so the flow cannot be judged any more */
-			bpf_map_delete_elem(&pend, &k);
-			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
+			/* shadow (or enforce 0): a would-drop. The segment passes and the flow stays pending; remember its range */
+			bump(ST_DROP_OOO);
+			if (!s->oset) {
+				s->olo = seq;
+				s->ohi = end_;
+				s->oset = 1;
+			} else {
+				if ((__s32)(seq - s->olo) < 0)
+					s->olo = seq;
+				if ((__s32)(end_ - s->ohi) > 0)
+					s->ohi = end_;
+			}
 			return 1;
-		}	/* a hole before this segment: the client retransmits in order */
+		}
 		if (skip >= plen)
 			goto other;			/* duplicate of bytes already seen */
 		len = s->h.len;
@@ -469,6 +503,12 @@ int hostgate(struct __sk_buff *skb)
 		s->h.exp = seq + plen;
 		s->h.segs++;
 		n = s->h.len;
+		if (s->oset && (__s32)(s->h.exp - s->olo) >= 0) {
+			if ((__s32)(s->h.exp - s->ohi) >= 0)
+				s->oset = 0;	/* the passed out-of-order bytes came again in order: nothing is missing */
+			else
+				gap = 1;	/* the next bytes are queued in the kernel and will not pass here: no later segment can be joined */
+		}
 	}
 	n64 = n;
 	asm volatile("" : "+r"(n64));
@@ -496,17 +536,20 @@ int hostgate(struct __sk_buff *skb)
 		return done(r);
 	}
 	if (r == ST_PASS_TRUNC) {
-		if (s->h.len < WIN && s->h.segs < MAXSEG)
-			return done(ST_PASS_TRUNC);	/* still no name: this segment passes, the flow stays pending */
+		if (s->h.len < WIN && s->h.segs < MAXSEG) {
+			if (!gap)
+				return done(ST_PASS_TRUNC);	/* still no name: this segment passes, the flow stays pending */
+			r = ST_PASS_OOO;	/* still no name, and the rest is out of reach: unjudged */
+		} else {
 limit:
-		r = mode >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+			r = mode >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+		}
 	} else if (r == ST_PASS_OK)
 		r = ST_PASS_OK2;
 	emit(s, r, 1);
 	bpf_map_delete_elem(&pend, &k);
 	{
-		__u32 *e = bpf_map_lookup_elem(&cfg, &z);
-		int drop = r != ST_PASS_OK2 && r != ST_PASS_TRUNC && r != ST_PASS_NOHOST && e && *e && mode >= 2;
+		int drop = r != ST_PASS_OK2 && r != ST_PASS_TRUNC && r != ST_PASS_NOHOST && r != ST_PASS_OOO && mode >= 2 && enforcing();
 		bpf_sk_storage_get(&flow, sk, drop ? &two : &one, BPF_SK_STORAGE_GET_F_CREATE);
 		if (!drop) {
 			bump(r);

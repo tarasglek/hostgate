@@ -1,6 +1,6 @@
 // hostgate-attach.c - static loader: load hostgate.bpf.o, pin prog+maps under /sys/fs/bpf/hostgate, attach (or in-place update) cgroup link.
 // usage: hostgate-attach [-o obj] [-c cgroup_dir] [-p pindir] [-e 0|1] [-m 0|1|2|3] [-l MASK] [-A] [-v]
-// -e enforce (default 1), -m mode tcfg[0] (default 1 = shadow), -l log mask tcfg[1] (default "trunc" = 0x1df00100; all|trunc|none|number|NAME|f:NAME,
+// -e enforce (default 1), -m mode tcfg[0] (default 1 = shadow), -l log mask tcfg[1] (default "trunc" = 0x5df00100; all|trunc|none|number|NAME|f:NAME,
 // see hostgate-ctl). Always writes what it is given or the default: it resets enforce, mode and mask on every run.
 // A pinned map whose type/key/value/max_entries differs from the object makes it fail before touching anything: rm that pin once.
 // -A: load and pin only, no cgroup link (systemd attaches via BPFProgram=ingress:<pindir>/prog)

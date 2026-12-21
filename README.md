@@ -80,12 +80,22 @@ Caddy has already accepted the connection, so a denied flow is held by Caddy unt
 A first skb that already fills the 4096-byte window without a name (a GRO-merged request) gets the limit at once on the listener: `drop_trunc` in mode 3, else `pass_trunc`, logged at stage 1 with `segs` 1, no pending entry.
 
 `enforce 0` overrides the mode: nothing is dropped. Log mask `tcfg[1]`: bits 0-15 = stage-0 (listener) verdicts, bits 16-31 = stage-1 (follow-up) verdicts; `emit()` tests
-bit `verdict + 16 * stage`. `all` = both halves (0x3fff3fff), `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
-busy host, so the default `trunc` = 0x1df00100 logs only stage-0 `pass_trunc` and, at stage 1, `drop_name drop_nosni drop_notls
-drop_nothttp pass_trunc pass_ok2 drop_ooo drop_trunc`. Verdicts, in bit order of each half:
+bit `verdict + 16 * stage`. `all` = both halves (0x7fff7fff), `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
+busy host, so the default `trunc` = 0x5df00100 logs only stage-0 `pass_trunc` and, at stage 1, `drop_name drop_nosni drop_notls
+drop_nothttp pass_trunc pass_ok2 drop_ooo drop_trunc pass_ooo`. Verdicts, in bit order of each half:
 `pass_other pass_syn drop_empty pass_ok drop_name drop_nosni drop_notls drop_nothttp pass_trunc pass_nohost
-pass_ok2 drop_ooo drop_trunc drop_flow`. A set bit writes one event to the
-ring buffer for every such verdict. In shadow mode a `drop_*` event at stage 1 is a would-drop.
+pass_ok2 drop_ooo drop_trunc drop_flow pass_ooo`. A set bit writes one event to the
+ring buffer for every such verdict, `drop_ooo` and `drop_flow` included. In shadow mode a `drop_*` event at stage 1 is a would-drop.
+A `drop_ooo` event shows the pending state (`segs`, `len` before the out-of-order segment); a `drop_flow` event has no
+bytes (`segs` 0, `len` 0) and `plen` = that segment's payload.
+
+Holes: mode 2 drops a segment that arrives after a hole (`drop_ooo`) and judges the in-order resend. Shadow (mode 1, or
+`enforce 0`) counts and logs the same `drop_ooo` as a would-drop and keeps the flow pending, so up to the first drop it
+judges exactly what mode 2 judges, and a fill that completes the name gets the same verdict. **Exception:** the passed
+out-of-order bytes are queued by the kernel and handed to the socket once the hole is filled, without passing the hook
+again. If the fill reaches them without a name, nothing later can be joined: the flow passes unjudged as `pass_ooo`
+(counted, logged at stage 1), where mode 2 would judge the resend. `pass_ooo` is the shadow undercount; closing it would
+need the program to copy out-of-order bytes into the pending entry (not done).
 
 `hostgate-log` prints, per event:
 `{"t":1734800000,"src":"203.0.113.9","sport":45880,"dport":443,"verdict":"pass_ok2","stage":1,"segs":2,"plen":1440,"len":1646,"rec":1646,"hs":1642,"hex":"160301..."}`
@@ -94,10 +104,10 @@ the first segment; `len` = bytes in `hex` (at most 4096); `rec`/`hs` = TLS recor
 `hex` is the raw hello or request head. Join to Caddy's access log on `src`+`sport` = `remote_ip`+`remote_port`.
 Events are lost when the 256 kB buffer is full; nothing else happens.
 
-Upgrade: the maps `stats` and `scratch` changed size and the pending-flow, socket and event maps are new. On the first
+Upgrade: `stats`, `scratch` and `pend` changed size (`pass_ooo`; earlier the pending-flow, socket and event maps were new). On the first
 run with this object `hostgate-attach` fails naming each incompatible pin. Remove them once and restart
 (counters reset; `names` and `cfg` are compatible, so the allowlist survives):
-`rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch`, then `systemctl restart reverse-bin hostgate-log`.
+`rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch /sys/fs/bpf/hostgate/pend`, then `systemctl restart reverse-bin hostgate-log`.
 `tcfg` keeps its definition, but the meaning of `tcfg[1]` changed (two halves); `hostgate-attach` always rewrites it, so no pin removal is needed.
 
 ## Build and test
@@ -107,7 +117,7 @@ run with this object `hostgate-attach` fails naming each incompatible pin. Remov
 - Daemon integration test: `test/integration.sh bin/rb-allowlist`
 - Kernel tools: `make -C hostgate` (clang, libbpf static)
 - Kernel tests run as root in a KVM VM with the host kernel:
-  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl`
+  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder`
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
 - Split-first-segment report (root): `hostgate/tools/trunc-report.py ACCESS_LOG [--since ...]`.
 - systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).

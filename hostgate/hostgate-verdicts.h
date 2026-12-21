@@ -9,7 +9,7 @@
 /* Order must match the ST_* enum in hostgate.bpf.c. */
 static const char *const names[] = {
 	"pass_other", "pass_syn", "drop_empty", "pass_ok", "drop_name", "drop_nosni",
-	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow",
+	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow", "pass_ooo",
 };
 #define NST (sizeof names / sizeof *names)
 /* The log mask tcfg[1] has two halves: bits 0-15 = stage 0 (listener, first segment) verdicts, bits 16-31 = stage 1 (follow-up segments).
@@ -17,8 +17,8 @@ static const char *const names[] = {
 #define LOG_STAGE1 16
 #define LOG_HALF ((1u << NST) - 1)
 #define LOG_ALL (LOG_HALF | (LOG_HALF << LOG_STAGE1))
-/* default mask of `trunc` (and of hostgate-attach -l): stage-0 pass_trunc + at stage 1 every name drop, pass_trunc, pass_ok2, drop_ooo, drop_trunc (0x1df00100) */
-#define LOG_TRUNC ((1u << 8) | (((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12)) << LOG_STAGE1))
+/* default mask of `trunc` (and of hostgate-attach -l): stage-0 pass_trunc + at stage 1 every name drop, pass_trunc, pass_ok2, drop_ooo, drop_trunc, pass_ooo (0x5df00100) */
+#define LOG_TRUNC ((1u << 8) | (((1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 14)) << LOG_STAGE1))
 
 /* parse a log mask: all | trunc | none | number | verdict names joined by , or |. NAME = stage 0, f:NAME = stage 1 (follow-up).
  * Returns 0 and sets *out, or -1. */
