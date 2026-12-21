@@ -55,7 +55,8 @@ rb-allowlist \
 - `hostgate-load-list PINDIR FILE`: sync the map from the list, then `enforce=1`. It does not touch mode or mask.
 - `hostgate-ctl PINDIR stat | enforce 0|1 | mode 0|1|2|3 | log MASK`: counters, kill switch
   (`enforce 0` = pass all), split-segment mode, event mask. `stat` ends with `enforce`, `mode`, `log 0x.. names` (stage-1 names with `f:`).
-  MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`; `NAME` = stage 0 (listener), `f:NAME` = stage 1 (follow-up).
+  MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`; `NAME` = stage 0 (listener), `f:NAME` = stage 1 (follow-up),
+  `n:drop_name` = name-only stage-0 `drop_name` (bit 15).
 - `hostgate-log [PINDIR]`: one JSON line per event on stdout (`deploy/systemd/hostgate-log.service`).
 - `hostgate-canary HOST:PORT`: connects with an unknown name and fails if it gets an answer.
 
@@ -80,9 +81,10 @@ Caddy has already accepted the connection, so a denied flow is held by Caddy unt
 A first skb that already fills the 4096-byte window without a name (a GRO-merged request) gets the limit at once on the listener: `drop_trunc` in mode 3, else `pass_trunc`, logged at stage 1 with `segs` 1, no pending entry.
 
 `enforce 0` overrides the mode: nothing is dropped. Log mask `tcfg[1]`: bits 0-15 = stage-0 (listener) verdicts, bits 16-31 = stage-1 (follow-up) verdicts; `emit()` tests
-bit `verdict + 16 * stage`. `all` = both halves (0x7fff7fff), `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
-busy host, so the default `trunc` = 0x5df00100 logs only stage-0 `pass_trunc` and, at stage 1, `drop_name drop_nosni drop_notls
-drop_nothttp pass_trunc pass_ok2 drop_ooo drop_trunc pass_ooo`. Verdicts, in bit order of each half:
+bit `verdict + 16 * stage`; bit 15 = `n:drop_name`. `all` = 0x7fffffff, `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
+busy host, so the default `trunc` = 0x5df08100 logs stage-0 `pass_trunc`, stage-0 `drop_name` **name only** (`n:drop_name`) and, at stage 1,
+`drop_name drop_nosni drop_notls drop_nothttp pass_trunc pass_ok2 drop_ooo drop_trunc pass_ooo`. The full stage-0 `drop_name` event (with
+the hello bytes) stays opt-in (`drop_name`); with both bits set only the full event is written. Verdicts, in bit order of each half:
 `pass_other pass_syn drop_empty pass_ok drop_name drop_nosni drop_notls drop_nothttp pass_trunc pass_nohost
 pass_ok2 drop_ooo drop_trunc drop_flow pass_ooo`. A set bit writes one event to the
 ring buffer for every such verdict, `drop_ooo` and `drop_flow` included. In shadow mode a `drop_*` event at stage 1 is a would-drop.
@@ -104,10 +106,39 @@ the first segment; `len` = bytes in `hex` (at most 4096); `rec`/`hs` = TLS recor
 `hex` is the raw hello or request head. Join to Caddy's access log on `src`+`sport` = `remote_ip`+`remote_port`.
 Events are lost when the 256 kB buffer is full; nothing else happens.
 
+A name-only event (stage-0 `drop_name` under `n:drop_name`) has `len` 0, no `hex`/`rec`/`hs`, and the parsed SNI or Host (lowercased, at
+most 127 bytes; `""` if the parser rejected it, e.g. too long) in `name`, bytes outside printable ASCII as `\u00XX`:
+`{"t":1797877891,"src":"127.0.0.1","sport":42292,"dport":443,"verdict":"drop_name","stage":0,"segs":1,"plen":85,"len":0,"name":"unknown.example.test"}`
+That is 150 bytes per line (IPv4, a 20-byte name; ring buffer record 168 bytes). At 30k listener drops/day: ~4.5 MB/day of message text,
+roughly 10-15 MB/day in the journal with its per-entry fields (estimate; a full stage-0 event is up to 8 kB of hex per drop).
+
+What is logged by default (`trunc`), per mode:
+
+| mode | listener (stage 0) | follow-up (stage 1) |
+|---|---|---|
+| any | `drop_name` name only; `pass_trunc` with the first segment; nothing for `pass_ok`, `drop_nosni/notls/nothttp/empty` | - |
+| 0 | as above | nothing (not judged) |
+| 1 | as above | would-drops `drop_name drop_nosni drop_notls drop_nothttp drop_ooo`, `pass_ok2 pass_trunc pass_ooo`, full bytes |
+| 2, 3 | as above | the same as real drops (+ `drop_trunc` in mode 3); `drop_flow` is counted, not logged |
+
+The listener judges in every mode (mode only changes split first segments), so a first-packet drop of an app missing from the allowlist
+is always a stage-0 `drop_name` with its name.
+
+### Diagnosis: "a site hangs" (mode 2)
+
+1. `journalctl -u hostgate-log -o cat --since -1h | hostgate/tools/dropped-names.py --allow /run/rb-allowlist/hosts --allow OLD_COPY --caddy-sites /etc/caddy/Caddyfile`
+   prints dropped names by count (stage 0 and stage 1); names flagged `allow:`/`caddy:` are real apps that were dropped.
+   Bots fill the top of the list with scanners' names; look at the flagged lines.
+2. Kill switch while you fix the list: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (nothing is dropped, everything is still counted
+   and logged; the next list change or restart sets enforce 1 again). Or `mode 1` to stop dropping split first segments only.
+3. Fix the app dir / sites dir so `rb-allowlist` publishes the name, then check `hostgate-ctl /sys/fs/bpf/hostgate stat` (enforce 1).
+
 Upgrade: `stats`, `scratch` and `pend` changed size (`pass_ooo`; earlier the pending-flow, socket and event maps were new). On the first
 run with this object `hostgate-attach` fails naming each incompatible pin. Remove them once and restart
 (counters reset; `names` and `cfg` are compatible, so the allowlist survives):
 `rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch /sys/fs/bpf/hostgate/pend`, then `systemctl restart reverse-bin hostgate-log`.
+Name-only events (0x5df08100) change no map: swap `hostgate.bpf.o`, `hostgate-attach`/`-ctl` and `hostgate-log` together and restart
+(`systemctl restart reverse-bin hostgate-log`); no pin removal. An old `hostgate-log` prints them with `len` 0 and an empty `hex`.
 `tcfg` keeps its definition, but the meaning of `tcfg[1]` changed (two halves); `hostgate-attach` always rewrites it, so no pin removal is needed.
 
 ## Build and test
@@ -121,6 +152,8 @@ run with this object `hostgate-attach` fails naming each incompatible pin. Remov
   (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first)
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
 - Split-first-segment report (root): `hostgate/tools/trunc-report.py ACCESS_LOG [--since ...]`.
+- Dropped names: `hostgate/tools/dropped-names.py [--allow FILE]... [--caddy-sites FILE]... < hostgate-log JSON`
+  (test: `python3 -I hostgate/tests/dropped_names_test.py`, host, no VM).
 - systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).
   Kill switch: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (until the next list change or restart).
 
