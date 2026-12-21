@@ -16,7 +16,7 @@
 #endif
 
 #define WIN 4096
-#define SEG 2048	/* most bytes taken from one follow-up segment */
+#define SEG 2048	/* most bytes taken by one load; a follow-up segment is joined in up to two loads */
 #define MAXSEG 4
 #define M (WIN - 1)
 #define KEYSZ 128
@@ -488,16 +488,24 @@ int hostgate(struct __sk_buff *skb)
 			goto other;			/* duplicate of bytes already seen */
 		len = s->h.len;
 		take = plen - skip;
-		if (take > SEG)
-			take = SEG;
 		if (len >= WIN)
 			goto limit;
-		n64 = take;
+		if (take > WIN - len)
+			take = WIN - len;	/* every new byte up to the window: a GRO-merged follow-up skb can carry more than SEG */
+		n64 = take > SEG ? SEG : take;
 		asm volatile("" : "+r"(n64));
 		if (n64 < 1 || n64 > SEG)
 			goto other;
 		if (bpf_skb_load_bytes(skb, poff + skip, s->buf + (len & M), n64) < 0)
 			goto other;
+		if (take > SEG) {	/* second piece; len + SEG < WIN here, so the mask does not wrap */
+			n64 = take - SEG;
+			asm volatile("" : "+r"(n64));
+			if (n64 < 1 || n64 > SEG)
+				goto other;
+			if (bpf_skb_load_bytes(skb, poff + skip + SEG, s->buf + ((len + SEG) & M), n64) < 0)
+				goto other;
+		}
 		len += take;
 		s->h.len = len > WIN ? WIN : len;
 		s->h.exp = seq + plen;
