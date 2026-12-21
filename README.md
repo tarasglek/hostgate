@@ -107,6 +107,7 @@ run with this object `hostgate-attach` fails naming each incompatible pin. Remov
 - Kernel tests run as root in a KVM VM with the host kernel:
   `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl`
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
+- Split-first-segment report (root): `hostgate/tools/trunc-report.py ACCESS_LOG [--since ...]`.
 - systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).
   Kill switch: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (until the next list change or restart).
 
