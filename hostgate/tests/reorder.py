@@ -24,7 +24,8 @@ sysctl_w('net.ipv4.tcp_timestamps', 0)
 log(load_prog(0)); write_names([ALLOWED.decode()]); rc, out = load_list(); check('setup', rc == 0 and enforce() == 1, out)
 tc = Map.get('tcfg')
 def mode(m): tc.idx_update(0, m)
-tc.idx_update(1, 0x1df00100)   # = hostgate-ctl "trunc" mask: stage-0 pass_trunc, stage 1: name drops, pass_trunc, pass_ok2, drop_ooo, drop_trunc
+tc.idx_update(1, 0x1df00100 | 1 << 29 | 1 << 30)   # hostgate-ctl "trunc" mask plus f:drop_flow and f:pass_ooo: stage-0 pass_trunc, stage 1: name drops, pass_trunc, pass_ok2, drop_ooo, drop_trunc, drop_flow, pass_ooo
+FLOWEV = (1, 'drop_flow', 0, 0)   # a drop_flow event: no pending entry, so no bytes (segs 0, len 0); plen = this segment's payload
 lg = start_log()
 
 def csum(b):
@@ -130,7 +131,7 @@ def judged(tag, port, full, plan, pre, ev0, segs, ln, n_full, n_before, extra_d2
             c = dict(pre); v = 'pass_ok2' if k == 'A' else 'drop_name'; c[v] = c.get(v, 0) + 1
             if k == 'D' and m >= 2 and extra_d2: c.update(extra_d2)
             drop = k == 'D' and m >= 2
-            run(tag, port, h, plan, m, k, (c, 1, n_before if drop else n_full, ev0 + [(1, v, segs, ln)]), **kw)
+            run(tag, port, h, plan, m, k, (c, 1, n_before if drop else n_full, ev0 + [(1, v, segs, ln)] + [FLOWEV] * c.get('drop_flow', 0)), **kw)
 
 H = LATE
 # ---- control: in order, 2 segments ----
@@ -144,19 +145,29 @@ judged('seg1, seg2 (decides), seg2 dup', 443, H, [(0, 1452), (1452, 1838), (1452
 # ---- intent: overlapping retransmits (a re-segmented resend that starts inside the bytes already seen): the seen bytes are skipped, the joined bytes stay exact ----
 judged('overlap: seg2 resent from 900 (overlaps seg1 tail by 100)', 443, H, [(0, 1000), (900, 1838)], {'pass_trunc': 1}, [(0, 'pass_trunc', 1, 1000)], 2, 1838, 1838, 1000)
 judged('overlap: seg3 resent from 1400 (overlaps seg2 tail by 100)', 443, H, [(0, 1000), (1000, 1500), (1400, 1838)], {'pass_trunc': 2}, [(0, 'pass_trunc', 1, 1000)], 3, 1838, 1838, 1500)
-# ---- intent: hole (segment 3 before 2): mode 1 cannot judge the flow any more and passes it, mode 2 drops the out-of-order segment (client resends in order) ----
+# ---- intent: hole (segment 3 before 2). Mode 2 drops the out-of-order segment (drop_ooo, logged) and judges the in-order resend. Mode 1 logs the same drop_ooo as a
+# would-drop and keeps judging; but the kernel has queued the passed bytes 1500-1838 and they never pass the hook again, so once the fill reaches them without a name the flow
+# is unjudged: pass_ooo (here the name is at 1800, inside those bytes) ----
 for m in (1, 2):
     for k in 'AD':
         mode(m); h = sw(H, k); plan = [(0, 1000), (1500, 1838), (1000, 1500), (1500, 1838)]; v = 'pass_ok2' if k == 'A' else 'drop_name'
-        if m == 1: run('hole then fill', 443, h, plan, m, k, ({'pass_trunc': 1, 'drop_ooo': 1}, 1, 1838, [(0, 'pass_trunc', 1, 1000)]), )
-        else: run('hole then fill', 443, h, plan, m, k, ({'pass_trunc': 2, 'drop_ooo': 1, v: 1}, 1, 1838 if k == 'A' else 1500, [(0, 'pass_trunc', 1, 1000), (1, v, 3, 1838)]))
+        if m == 1: run('hole then fill', 443, h, plan, m, k, ({'pass_trunc': 1, 'drop_ooo': 1, 'pass_ooo': 1}, 1, 1838, [(0, 'pass_trunc', 1, 1000), (1, 'drop_ooo', 1, 1000), (1, 'pass_ooo', 2, 1500)]), pend=0)
+        else: run('hole then fill', 443, h, plan, m, k, ({'pass_trunc': 2, 'drop_ooo': 1, v: 1}, 1, 1838 if k == 'A' else 1500, [(0, 'pass_trunc', 1, 1000), (1, 'drop_ooo', 1, 1000), (1, v, 3, 1838)]), pend=0)
+# ---- intent: hole after the name: the fill decides. Shadow must judge exactly what mode 2 judges (same verdict, same segs/len), not give up on the flow ----
+for m in (1, 2):
+    for k in 'AD':
+        mode(m); h = sw(H, k); plan = [(0, 1000), (1830, 1838), (1000, 1830), (1830, 1838)]; v = 'pass_ok2' if k == 'A' else 'drop_name'
+        drop = m == 2 and k == 'D'
+        c = {'pass_trunc': 1, 'drop_ooo': 1, v: 1}
+        if drop: c['drop_flow'] = 1
+        run('hole after the name, fill decides', 443, h, plan, m, k, (c, 1, 1000 if drop else 1838, [(0, 'pass_trunc', 1, 1000), (1, 'drop_ooo', 1, 1000), (1, v, 2, 1830)] + [FLOWEV] * drop), pend=0)
 # ---- intent: segment limit (4 segments / 4096 bytes). 4 segments with the name in the 4th is judged; 5 segments, name in the 5th, hits the limit on the 4th ----
 judged('4 segments, name in the 4th: judged', 443, H, [(0, 500), (500, 1000), (1000, 1500), (1500, 1838)], {'pass_trunc': 3}, [(0, 'pass_trunc', 1, 500)], 4, 1838, 1838, 1500, modes=(1, 2, 3))
 for m in (1, 2, 3):
     for k in 'AD':
         mode(m); plan = [(0, 400), (400, 800), (800, 1200), (1200, 1600), (1600, 1838)]
         if m < 3: want = ({'pass_trunc': 4}, 1, 1838, [(0, 'pass_trunc', 1, 400), (1, 'pass_trunc', 4, 1600)])
-        else: want = ({'pass_trunc': 3, 'drop_trunc': 1, 'drop_flow': 1}, 1, 1200, [(0, 'pass_trunc', 1, 400), (1, 'drop_trunc', 4, 1600)])
+        else: want = ({'pass_trunc': 3, 'drop_trunc': 1, 'drop_flow': 1}, 1, 1200, [(0, 'pass_trunc', 1, 400), (1, 'drop_trunc', 4, 1600), FLOWEV])
         run('5 segments, name in the 5th (limit at the 4th)', 443, sw(H, k), plan, m, k, want)
 # ---- control: early SNI: the first segment decides on the listener whatever follows ----
 for m in (1, 2):
@@ -179,7 +190,7 @@ for m in (1, 2, 3):
     for k in 'AD':
         mode(m); plan = [(0, 1452), (1452, 2904), (2904, 4356), (4356, 5422)]
         if m < 3: want = ({'pass_trunc': 3}, 1, 1, [(0, 'pass_trunc', 1, 1452), (1, 'pass_trunc', 3, 4096)])
-        else: want = ({'pass_trunc': 2, 'drop_trunc': 1, 'drop_flow': 1}, 1, None, [(0, 'pass_trunc', 1, 1452), (1, 'drop_trunc', 3, 4096)])
+        else: want = ({'pass_trunc': 2, 'drop_trunc': 1, 'drop_flow': 1}, 1, None, [(0, 'pass_trunc', 1, 1452), (1, 'drop_trunc', 3, 4096), FLOWEV])
         run('5422-byte request, Host at 5019 (beyond the 4096 window)', 80, sw(LONG, k), plan, m, k, want, wait=1.0)
 
 # ---- intent: the whole 5422-byte request arrives as ONE skb (GRO-merged on a real NIC; here one 5422-byte segment): window already full at the listener, so there is
