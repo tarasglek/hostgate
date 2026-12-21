@@ -79,20 +79,31 @@ def stat_clean(d):
     for k in ('pass_other', 'pass_syn', 'drop_empty'): d.pop(k, 0)
     return d
 
+pendm = Map.get('pend')
+def pend_n():
+    """number of entries in the pending-reassembly LRU map."""
+    n = 0; cur = None
+    while True:
+        nb = ctypes.create_string_buffer(128); kp = 0
+        if cur is not None: kb = ctypes.create_string_buffer(cur, 128); kp = ctypes.addressof(kb)
+        r, e, _ = bpf(4, struct.pack('<IxxxxQQ', pendm.fd, kp, ctypes.addressof(nb)))
+        if r != 0: return n
+        n += 1; cur = nb.raw
+
 RECORDS = []
-def run(tag, port, full, plan, m, kind, want, wait=1.2, rawmode=True):
+def run(tag, port, full, plan, m, kind, want, wait=1.2, rawmode=True, pend=None):
     """plan: list of (a, b) = inject full[a:b] at stream offset a, or a float = sleep that many seconds (the pause IS the case).
     want = (counters, accepted, n_delivered_or_None, events); returns nothing, records a check."""
     ctr, wacc, wn, wevs = want
     if port == 443:
         if rawmode: open('/run/hostgate/raw443', 'w').close()
         elif os.path.exists('/run/hostgate/raw443'): os.unlink('/run/hostgate/raw443')
-    s0 = stats(); f = Flow(port)
+    s0 = stats(); p0 = pend_n(); f = Flow(port)
     for step in plan:
         if isinstance(step, float): time.sleep(step); continue
         f.inject(step[0], full[step[0]:step[1]])
     rep = f.wait_reply(wait)
-    sd = stat_clean(sdelta(s0, stats())); a = acc(port) - f.a0; f.close()
+    sd = stat_clean(sdelta(s0, stats())); a = acc(port) - f.a0; dp = pend_n() - p0; f.close()
     if port == 443 and rawmode:
         if rep.startswith(b'RAW '):
             _, n, h = rep.split(); n = int(n); got = ('n=%d' % n, n if h == hashlib.sha1(full[:n]).hexdigest().encode() else -1)
@@ -104,7 +115,8 @@ def run(tag, port, full, plan, m, kind, want, wait=1.2, rawmode=True):
     else:
         exp = b'ok %s 0 %s' % (kind_name(kind), hashlib.sha1(b'').hexdigest().encode())
         okr = (wn is None and rep == b'') or (wn is not None and rep.startswith(b'HTTP/1.1 200') and rep.endswith(exp)); obs = ('served host=%s' % rep.rsplit(b' ', 3)[-3].decode()) if rep else 'no reply'
-    ok = sd == ctr and a == wacc and okr
+    ok = sd == ctr and a == wacc and okr and (pend is None or dp == pend)
+    if pend is not None: obs += ' pend%+d' % dp
     RECORDS.append((tag, m, kind, f.sport, wevs, full))
     check('%s [mode %d %s]' % (tag, m, kind), ok, '%s acc=%d %s | want %s acc=%d %s' % (fmt_d(sd), a, obs, fmt_d(ctr), wacc, 'reply' if wn else 'none') if not ok else '%s acc=%d %s' % (fmt_d(sd), a, obs))
 def kind_name(k): return ALLOWED if k == 'A' else DENIED
@@ -169,6 +181,15 @@ for m in (1, 2, 3):
         if m < 3: want = ({'pass_trunc': 3}, 1, 1, [(0, 'pass_trunc', 1, 1452), (1, 'pass_trunc', 3, 4096)])
         else: want = ({'pass_trunc': 2, 'drop_trunc': 1, 'drop_flow': 1}, 1, None, [(0, 'pass_trunc', 1, 1452), (1, 'drop_trunc', 3, 4096)])
         run('5422-byte request, Host at 5019 (beyond the 4096 window)', 80, sw(LONG, k), plan, m, k, want, wait=1.0)
+
+# ---- intent: the whole 5422-byte request arrives as ONE skb (GRO-merged on a real NIC; here one 5422-byte segment): window already full at the listener, so there is
+# no follow-up segment and no verdict would ever come. The limit must apply at once (mode 3: drop_trunc, else pass) and leave no pending entry. ----
+for m in (1, 2, 3):
+    for k in 'AD':
+        mode(m)
+        if m < 3: want = ({'pass_trunc': 1}, 1, 1, [(1, 'pass_trunc', 1, 4096)])
+        else: want = ({'drop_trunc': 1}, 0, None, [(1, 'drop_trunc', 1, 4096)])
+        run('5422-byte request in ONE segment (> window at the listener)', 80, sw(LONG, k), [(0, 5422)], m, k, want, wait=1.0, pend=0)
 
 # ---- events: one barrier flow, then every case's events (stage, verdict, segs, len) and bytes (hex == the stream prefix) are compared per client port ----
 mode(1); f = Flow(443); f.inject(0, LATE[:1452]); bar = f.sport
