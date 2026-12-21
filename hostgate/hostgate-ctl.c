@@ -1,7 +1,11 @@
-/* hostgate-ctl.c - read the pinned hostgate counters and switch enforcement.
+/* hostgate-ctl.c - read the pinned hostgate counters and switch enforcement, mode and event log.
  *
- * usage: hostgate-ctl <pindir> stat          print each counter summed over CPUs
+ * usage: hostgate-ctl <pindir> stat          print each counter summed over CPUs, then enforce, mode, log (mask in hex)
  *        hostgate-ctl <pindir> enforce 0|1   set cfg[0].enforce (0 = count and pass)
+ *        hostgate-ctl <pindir> mode 0|1|2|3  set tcfg[0]: 0 log only, 1 shadow (judge follow-up segments, drop nothing),
+ *                                            2 drop on a name verdict, 3 also drop at the limits
+ *        hostgate-ctl <pindir> log MASK      set tcfg[1], the verdicts written to the event ring buffer. MASK is
+ *                                            all | trunc | none | a number (0x.. ok) | verdict names joined by ',' or '|'
  *
  * Raw bpf(2) syscalls, no libbpf. exit 0 ok, 1 bpf/IO error, 2 usage.
  */
@@ -13,13 +17,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/bpf.h>
-
-/* Order must match the ST_* enum in hostgate.bpf.c. */
-static const char *names[] = {
-	"pass_other", "pass_syn", "drop_empty", "pass_ok", "drop_name", "drop_nosni",
-	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow",
-};
-#define NST (sizeof names / sizeof *names)
+#include "hostgate-verdicts.h"
 
 static int bpf(int cmd, union bpf_attr *a) { return (int)syscall(__NR_bpf, cmd, a, sizeof *a); }
 
@@ -54,6 +52,19 @@ static int possible_cpus(void)
 	return hi + 1;
 }
 
+/* tcfg[idx] get/set; returns 0 or -1 with errno set */
+static int tcfg_op(const char *pin, int cmd, uint32_t idx, uint32_t *v)
+{
+	char path[4096];
+	snprintf(path, sizeof path, "%s/tcfg", pin);
+	int fd = obj_get(path);
+	if (fd < 0) { fprintf(stderr, "hostgate-ctl: open %s: %s\n", path, strerror(errno)); return -1; }
+	int r = map_op(cmd, fd, &idx, v);
+	if (r) fprintf(stderr, "hostgate-ctl: %s %s: %s\n", cmd == BPF_MAP_LOOKUP_ELEM ? "lookup" : "update", path, strerror(errno));
+	close(fd);
+	return r;
+}
+
 static int die(const char *what, const char *path)
 {
 	fprintf(stderr, "hostgate-ctl: %s %s: %s\n", what, path, strerror(errno));
@@ -81,6 +92,22 @@ int main(int argc, char **argv)
 		if (cfd < 0) return die("open", path);
 		if (map_op(BPF_MAP_LOOKUP_ELEM, cfd, &z, &e)) return die("lookup", path);
 		printf("enforce %u\n", e);
+		uint32_t mode, mask;
+		if (tcfg_op(argv[1], BPF_MAP_LOOKUP_ELEM, 0, &mode) || tcfg_op(argv[1], BPF_MAP_LOOKUP_ELEM, 1, &mask)) return 1;
+		printf("mode %u\nlog 0x%x\n", mode, mask);
+		return 0;
+	}
+	if (argc == 4 && !strcmp(argv[2], "mode") && argv[3][0] >= '0' && argv[3][0] <= '3' && !argv[3][1]) {
+		uint32_t m = (uint32_t)(argv[3][0] - '0');
+		if (tcfg_op(argv[1], BPF_MAP_UPDATE_ELEM, 0, &m)) return 1;
+		printf("mode %u\n", m);
+		return 0;
+	}
+	if (argc == 4 && !strcmp(argv[2], "log")) {
+		uint32_t m;
+		if (parse_mask(argv[3], &m)) { fprintf(stderr, "hostgate-ctl: bad log mask '%s'\n", argv[3]); return 2; }
+		if (tcfg_op(argv[1], BPF_MAP_UPDATE_ELEM, 1, &m)) return 1;
+		printf("log 0x%x\n", m);
 		return 0;
 	}
 	if (argc == 4 && !strcmp(argv[2], "enforce") && (!strcmp(argv[3], "0") || !strcmp(argv[3], "1"))) {
@@ -92,6 +119,6 @@ int main(int argc, char **argv)
 		printf("enforce %u\n", e);
 		return 0;
 	}
-	fprintf(stderr, "usage: hostgate-ctl <pindir> stat | hostgate-ctl <pindir> enforce 0|1\n");
+	fprintf(stderr, "usage: hostgate-ctl <pindir> stat | enforce 0|1 | mode 0|1|2|3 | log all|trunc|none|MASK|verdict,verdict,..\n");
 	return 2;
 }
