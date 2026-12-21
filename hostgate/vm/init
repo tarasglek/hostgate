@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+export PATH=/usr/bin:/bbin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
+mount -t cgroup2 none /sys/fs/cgroup; mount -t bpf bpf /sys/fs/bpf
+mkdir -p /dev/pts /run/hostgate
+ip link set lo up
+mkdir -p /sys/fs/cgroup/hostgate
+T=$(sed -n 's/.*hostgate\.test=\([^ ]*\).*/\1/p' /proc/cmdline)
+echo "=== hostgate-vm boot: $(uname -r) test=$T"
+cd /tests
+sh /tests/$T.sh 2>&1
+echo "=== hostgate-vm done rc=$?"
+poweroff -f

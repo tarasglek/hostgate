@@ -1,0 +1,354 @@
+// hostgate.bpf.c - cgroup_skb/ingress listener filter: drop first segments whose TLS SNI / HTTP Host is not allowed.
+// Build: clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu -c hostgate.bpf.c -o hostgate.bpf.o
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/tcp.h>
+#include <linux/in.h>
+#include <bpf/bpf_helpers.h>
+
+#ifndef COUNT_OTHER
+#define COUNT_OTHER 1
+#endif
+#ifndef TLS_EXTS
+#define TLS_EXTS 64
+#endif
+
+#define WIN 2048
+#define M (WIN - 1)
+#define KEYSZ 128
+
+enum {
+	ST_PASS_OTHER, ST_PASS_SYN, ST_DROP_EMPTY, ST_PASS_OK, ST_DROP_NAME, ST_DROP_NOSNI,
+	ST_DROP_NOTLS, ST_DROP_NOTHTTP, ST_PASS_TRUNC, ST_PASS_NOHOST, ST_MAX
+};
+
+struct scratch {
+	__u8 buf[WIN];
+	__u8 key[KEYSZ];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__uint(key_size, KEYSZ);
+	__uint(value_size, sizeof(__u32));
+} names SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, ST_MAX);
+	__type(key, __u32);
+	__type(value, __u64);
+} stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} cfg SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct scratch);
+} scratch SEC(".maps");
+
+static __always_inline void bump(__u32 idx)
+{
+	__u64 *c = bpf_map_lookup_elem(&stats, &idx);
+	if (c)
+		(*c)++;
+}
+
+static __always_inline int done(__u32 idx)
+{
+	bump(idx);
+	switch (idx) {
+	case ST_DROP_EMPTY: case ST_DROP_NAME: case ST_DROP_NOSNI: case ST_DROP_NOTLS: case ST_DROP_NOTHTTP: {
+		__u32 z = 0;
+		__u32 *e = bpf_map_lookup_elem(&cfg, &z);
+		return (e && *e) ? 0 : 1;
+	}
+	}
+	return 1;
+}
+
+static __always_inline __u32 b8(struct scratch *s, __u32 i) { return s->buf[i & M]; }
+static __always_inline __u32 b16(struct scratch *s, __u32 i) { return (b8(s, i) << 8) | b8(s, i + 1); }
+static __always_inline __u32 lc(__u32 c) { return (c >= 'A' && c <= 'Z') ? c | 0x20 : c; }
+
+static __always_inline int lookup(struct scratch *s)
+{
+	return bpf_map_lookup_elem(&names, s->key) ? ST_PASS_OK : ST_DROP_NAME;
+}
+
+/* ---------------- TLS ---------------- */
+enum { TR_RUN, TR_SNI, TR_VERDICT };
+struct tctx { struct scratch *s; __u32 n, hard, mal, off, ext_end, res, verdict, name_off, name_len; };
+
+#define TFAIL(c, v) do { (c)->verdict = (v); (c)->res = TR_VERDICT; return 1; } while (0)
+#define NEEDC(c, o, l) do { \
+		if ((o) + (l) > (c)->hard) TFAIL(c, (c)->mal ? ST_DROP_NOTLS : ST_PASS_TRUNC); \
+		if ((o) + (l) > (c)->n) TFAIL(c, ST_PASS_TRUNC); \
+	} while (0)
+
+static long ext_cb(__u32 i, struct tctx *c)
+{
+	struct scratch *s = c->s;
+	__u32 off = c->off, v, len, nl;
+
+	if (off == c->ext_end) TFAIL(c, ST_DROP_NOSNI);
+	NEEDC(c, off, 4);
+	v = b16(s, off);
+	len = b16(s, off + 2);
+	if (off + 4 + len > c->ext_end) TFAIL(c, ST_DROP_NOTLS);
+	if (v == 0) {
+		/* server_name: list_len(2) type(1) len(2) name */
+		if (len < 5) TFAIL(c, ST_DROP_NOTLS);
+		NEEDC(c, off + 4, 5);
+		if (b8(s, off + 6) != 0) TFAIL(c, ST_DROP_NOTLS);
+		nl = b16(s, off + 7);
+		if (5 + nl > len) TFAIL(c, ST_DROP_NOTLS);
+		NEEDC(c, off + 9, nl);
+		if (nl == 0 || nl > KEYSZ - 1) TFAIL(c, ST_DROP_NAME);
+		if (b8(s, off + 9 + nl - 1) == '.') TFAIL(c, ST_DROP_NAME);
+		c->name_off = off + 9;
+		c->name_len = nl;
+		c->res = TR_SNI;
+		return 1;
+	}
+	c->off = off + 4 + len;
+	return 0;
+}
+
+static __always_inline int tls(struct scratch *s, __u32 n)
+{
+	__u32 reclen, hello_end, off, j, nl, no;
+	struct tctx c = { .s = s, .n = n, .res = TR_RUN };
+
+	if (n >= 1 && b8(s, 0) != 0x16) return ST_DROP_NOTLS;
+	if (n >= 2 && b8(s, 1) != 0x03) return ST_DROP_NOTLS;
+	if (n >= 6 && b8(s, 5) != 0x01) return ST_DROP_NOTLS;
+	if (n < 9) return ST_PASS_TRUNC;
+	reclen = b16(s, 3);
+	if (reclen > 16384 + 2048) return ST_DROP_NOTLS;
+	hello_end = 9 + ((b8(s, 6) << 16) | b16(s, 7));
+	c.hard = 5 + reclen;
+	c.mal = 1;
+	if (hello_end > c.hard)
+		c.mal = 0;	/* hello continues in a later TLS record */
+	else
+		c.hard = hello_end;
+
+#define NEED(o, l) do { \
+		if ((o) + (l) > c.hard) return c.mal ? ST_DROP_NOTLS : ST_PASS_TRUNC; \
+		if ((o) + (l) > n) return ST_PASS_TRUNC; \
+	} while (0)
+
+	NEED(43, 1);
+	off = 44 + b8(s, 43);
+	NEED(off, 2);
+	off += 2 + b16(s, off);
+	NEED(off, 1);
+	off += 1 + b8(s, off);
+	if (off == hello_end) return ST_DROP_NOSNI;	/* hello without extensions */
+	NEED(off, 2);
+	c.ext_end = off + 2 + b16(s, off);
+	c.off = off + 2;
+	if (c.ext_end > hello_end) return ST_DROP_NOTLS;
+#undef NEED
+
+	bpf_loop(TLS_EXTS, ext_cb, &c, 0);
+	if (c.res == TR_VERDICT) return c.verdict;
+	if (c.res != TR_SNI) {
+		if (c.off == c.ext_end) return ST_DROP_NOSNI;
+		return ST_PASS_TRUNC;	/* more than TLS_EXTS extensions before SNI: fail open */
+	}
+	nl = c.name_len;
+	no = c.name_off;
+	__builtin_memset(s->key, 0, KEYSZ);
+	for (j = 0; j < KEYSZ - 1; j++) {
+		if (j >= nl) break;
+		s->key[j] = lc(b8(s, no + j));
+	}
+	return lookup(s);
+}
+
+/* ---------------- HTTP ---------------- */
+enum { SC_RUN, SC_FOUND, SC_NOHOST, SC_END };
+struct scan { struct scratch *s; __u32 n; __u32 pos; __u32 res; };
+
+static long scan_cb(__u32 i, struct scan *c)
+{
+	struct scratch *s = c->s;
+	__u32 n = c->n, p, ch;
+
+	if (b8(s, i) != '\n') return 0;
+	p = i + 1;
+	if (p >= n) { c->res = SC_END; return 1; }
+	ch = b8(s, p);
+	if (ch == '\n') { c->res = SC_NOHOST; return 1; }
+	if (ch == '\r') {
+		if (p + 1 >= n) { c->res = SC_END; return 1; }
+		if (b8(s, p + 1) == '\n') { c->res = SC_NOHOST; return 1; }
+		return 0;
+	}
+	if (p + 5 > n) { c->res = SC_END; return 1; }
+	if ((ch | 0x20) == 'h' && (b8(s, p + 1) | 0x20) == 'o' && (b8(s, p + 2) | 0x20) == 's' &&
+	    (b8(s, p + 3) | 0x20) == 't' && b8(s, p + 4) == ':') {
+		c->pos = p + 5;
+		c->res = SC_FOUND;
+		return 1;
+	}
+	return 0;
+}
+
+enum { HC_RUN, HC_DONE, HC_TRUNC, HC_LONG };
+struct hcopy { struct scratch *s; __u32 n, q, inb, res, len; };
+
+static long hcopy_cb(__u32 j, struct hcopy *c)
+{
+	struct scratch *s = c->s;
+	__u32 ch;
+
+	if (c->q + j >= c->n) { c->res = HC_TRUNC; return 1; }
+	ch = b8(s, c->q + j);
+	if (ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' || (ch == ':' && !c->inb)) {
+		c->res = HC_DONE; c->len = j; return 1;
+	}
+	if (j >= KEYSZ - 1) { c->res = HC_LONG; return 1; }
+	if (ch == '[') c->inb = 1;
+	if (ch == ']') c->inb = 0;
+	{
+		__u64 idx = j;
+		asm volatile("%0 &= %1" : "+r"(idx) : "i"(KEYSZ - 1));	/* keep the mask: clang drops it, the verifier needs it */
+		s->key[idx] = lc(ch);
+	}
+	return 0;
+}
+
+static __always_inline int http(struct scratch *s, __u32 n)
+{
+	__u32 w, q, j, ch, k;
+	struct scan sc = { .s = s, .n = n, .pos = 0, .res = SC_RUN };
+
+	if (n < 4) {
+		ch = b8(s, 0);
+		if (ch == 'G' || ch == 'P' || ch == 'H' || ch == 'D' || ch == 'O' || ch == 'C' || ch == 'T')
+			return ST_PASS_TRUNC;
+		return ST_DROP_NOTHTTP;
+	}
+	w = (b8(s, 0) << 24) | (b8(s, 1) << 16) | (b8(s, 2) << 8) | b8(s, 3);
+	switch (w) {
+	case 0x47455420: /* GET  */ case 0x504f5354: /* POST */ case 0x48454144: /* HEAD */
+	case 0x50555420: /* PUT  */ case 0x44454c45: /* DELE */ case 0x4f505449: /* OPTI */
+	case 0x50415443: /* PATC */ case 0x434f4e4e: /* CONN */ case 0x54524143: /* TRAC */
+		break;
+	default:
+		return ST_DROP_NOTHTTP;
+	}
+	bpf_loop(n, scan_cb, &sc, 0);
+	if (sc.res == SC_NOHOST) {
+		bump(ST_PASS_NOHOST);
+		return ST_PASS_TRUNC;
+	}
+	if (sc.res != SC_FOUND)
+		return ST_PASS_TRUNC;
+
+	q = sc.pos;
+	for (k = 0; k < 8; k++) {
+		if (q >= n) return ST_PASS_TRUNC;
+		ch = b8(s, q);
+		if (ch != ' ' && ch != '\t') break;
+		q++;
+	}
+	__builtin_memset(s->key, 0, KEYSZ);
+	{
+		struct hcopy hc = { .s = s, .n = n, .q = q, .inb = 0, .res = HC_RUN, .len = 0 };
+		bpf_loop(KEYSZ, hcopy_cb, &hc, 0);
+		if (hc.res == HC_TRUNC) return ST_PASS_TRUNC;
+		if (hc.res == HC_LONG) return ST_DROP_NAME;
+		j = hc.len;
+	}
+	if (j == 0) return ST_DROP_NAME;
+	return lookup(s);
+}
+
+SEC("cgroup_skb/ingress")
+int hostgate(struct __sk_buff *skb)
+{
+	struct bpf_sock *sk = skb->sk;
+	void *data, *end;
+	struct tcphdr *tcp;
+	struct scratch *s;
+	__u32 hl, thl, poff, plen, n, port, z = 0, r;
+
+	if (!sk)
+		goto other;
+	sk = bpf_sk_fullsock(sk);
+	if (!sk || sk->state != BPF_TCP_LISTEN)
+		goto other;
+	port = sk->src_port;
+	if (port != 80 && port != 443)
+		goto other;
+
+	data = (void *)(long)skb->data;
+	end = (void *)(long)skb->data_end;
+	{
+		struct iphdr *ip = data;
+		if ((void *)(ip + 1) > end)
+			goto other;
+		if (ip->version == 4) {
+			if (ip->protocol != IPPROTO_TCP)
+				goto other;
+			hl = ip->ihl * 4;
+			if (hl < 20)
+				goto other;
+		} else if (ip->version == 6) {
+			struct ipv6hdr *ip6 = data;
+			if ((void *)(ip6 + 1) > end || ip6->nexthdr != IPPROTO_TCP)
+				goto other;
+			hl = 40;
+		} else
+			goto other;
+	}
+	tcp = data + hl;
+	if ((void *)(tcp + 1) > end)
+		goto other;
+	if (tcp->syn || tcp->rst)
+		return done(ST_PASS_SYN);
+	thl = tcp->doff * 4;
+	poff = hl + thl;
+	if (skb->len <= poff)
+		return done(ST_DROP_EMPTY);
+	plen = skb->len - poff;
+	asm volatile("" : "+r"(plen));	/* hide skb->len > poff from clang: the verifier cannot derive plen >= 1 */
+	if (plen < 1)
+		return done(ST_DROP_EMPTY);
+	n = plen > WIN ? WIN : plen;
+
+	s = bpf_map_lookup_elem(&scratch, &z);
+	if (!s)
+		return 1;
+	if (bpf_skb_load_bytes(skb, poff, s->buf, n) < 0)
+		return done(ST_PASS_TRUNC);
+#if defined(SKIP_HTTP)
+	r = (port == 443) ? tls(s, n) : ST_PASS_OK;
+#elif defined(SKIP_TLS)
+	r = (port == 443) ? ST_PASS_OK : http(s, n);
+#else
+	r = (port == 443) ? tls(s, n) : http(s, n);
+#endif
+	return done(r);
+other:
+#if COUNT_OTHER
+	bump(ST_PASS_OTHER);
+#endif
+	return 1;
+}
+
+char _license[] SEC("license") = "Dual MIT/GPL";
