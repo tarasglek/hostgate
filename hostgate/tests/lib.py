@@ -174,3 +174,20 @@ def eth_set(cmd, val, dev=b'lo'):
 def lo_gso(on):
     """ETHTOOL_STSO(0x1f) / SGSO(0x24): with TSO/GSO on, loopback hands multi-MSS super-skbs to the receiver (no split)."""
     eth_set(0x1f, int(on)); eth_set(0x24, int(on))
+
+# ---------- hostgate-log ----------
+import json
+EVLOG = '/run/hostgate/ev.log'
+def start_log(pin=PIN):
+    """start hostgate-log writing JSON lines to EVLOG; returns the Popen."""
+    open(EVLOG, 'w').close()
+    return subprocess.Popen(['sh', '-c', 'exec hostgate-log %s > %s 2>&1' % (pin, EVLOG)])
+def events(): return [json.loads(l) for l in open(EVLOG).read().split('\n') if l.startswith('{')]
+def wait_event(pred, timeout=5.0):
+    """the reader prints asynchronously: wait (bounded) until an event matching pred has been printed; return all events, or None on timeout."""
+    end = time.time() + timeout
+    while True:
+        e = events()
+        if any(pred(x) for x in e): return e
+        if time.time() > end: return None
+        time.sleep(0.01)

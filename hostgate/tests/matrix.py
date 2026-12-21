@@ -85,17 +85,22 @@ def pqhello(name, sni_first):
 h = pqhello('app1.' + S, True); check('pq hello is bigger than one MSS (1440)', len(h) > 1440, len(h))
 allowed('PQ-sized hello, SNI first (Firefox shape), 2 segments, MTU 1492', 443, [h], http=False)
 denied('PQ-sized hello, unknown SNI first', 443, [pqhello('unknown.' + S, True)])
-# fail-open: SNI only in the second segment -> reaches the server (which must refuse it)
+# fail-open: SNI only in the second segment -> reaches the server (which must refuse it). The matrix runs in the attach default, mode 1 (shadow):
+# follow-up segments are judged and counted but nothing is dropped; modes 2 and 3 (split flows dropped) are tested in trunc.py and ctl.py.
 allowed('FAIL-OPEN PQ hello, SNI after the key share (Chrome shape): reaches the server', 443, [pqhello('unknown.' + S, False)], http=False)
 sh('ip link set lo mtu 65536'); lo_gso(1)
 allowed('FAIL-OPEN SNI in the second segment (hello split at byte 60, before the SNI extension)', 443, [hello('unknown.' + S)[:60], hello('unknown.' + S)[60:]], http=False)
-allowed('FAIL-OPEN 3000-byte path, Host beyond the 2048-byte window', 80, [http_req('unknown.' + S, path='/' + 'a' * 3000)])
+# intent: the window is 4096 bytes since the split-segment work, so a 3000-byte path (one GSO skb here, ~3070 bytes) is judged on the listener
+denied('3000-byte path, unknown Host inside the 4096-byte window', 80, [http_req('unknown.' + S, path='/' + 'a' * 3000)])
+allowed('3000-byte path, allowed Host inside the 4096-byte window', 80, [http_req('app1.' + S, path='/' + 'a' * 3000)])
+# intent: a Host beyond the window still fails open on the listener (mode 1 judges it on follow-ups only if it is split; one 6000-byte skb is not)
+allowed('FAIL-OPEN 6000-byte path, Host beyond the 4096-byte window', 80, [http_req('unknown.' + S, path='/' + 'a' * 6000)])
 allowed('FAIL-OPEN request line and headers in separate segments', 80, [b'GET / HTTP/1.1\r\n', b'Host: unknown.' + S.encode() + b'\r\n\r\n'])
 # by design the program lets these through: Caddy / net/http must refuse them (it is a filter for names, not a parser)
 allowed('FAIL-OPEN no Host header at all (counted as pass_nohost)', 80, [b'GET / HTTP/1.1\r\n\r\n'], http=False)
 allowed('KNOWN QUIRK allowed name + trailing NUL in Host matches (key is NUL padded); net/http rejects NUL Hosts', 80, [http_req('app1.' + S + '\0')], http=False)
 c0 = stats()['pass_trunc']
-raw_try(80, [http_req('unknown.' + S, path='/' + 'a' * 3000)], wait=0.2)
+raw_try(80, [http_req('unknown.' + S, path='/' + 'a' * 6000)], wait=0.2)
 check('FAIL-OPEN is counted in pass_trunc', stats()['pass_trunc'] > c0)
 
 # ---------------- list changes (the kernel half; the inotify half is the daemon's own integration test) ----------------

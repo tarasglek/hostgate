@@ -1,4 +1,4 @@
-"""Prototype test: logging and judging flows whose name is not in the first segment (tcfg[0] = 0 log only, 1 judge + fail open at limits, 2 strict)."""
+"""Judging and logging of flows whose name is not in the first segment (tcfg[0]: 0 log only, 1 shadow, 2 drop on a name verdict, 3 also drop at the limits)."""
 from kt import *
 import json
 log('kernel', os.uname().release)
@@ -8,9 +8,7 @@ log(load_prog(0)); write_names([A]); rc, out = load_list(); check('setup', rc ==
 tc = Map.get('tcfg')
 def mode(m): tc.idx_update(0, m)
 tc.idx_update(1, (1 << 8) | (1 << 10) | (1 << 4) | (1 << 12) | (1 << 5) | (1 << 6) | (1 << 7))
-lg = subprocess.Popen(['sh', '-c', 'exec hostgate-log > /run/hostgate/ev.log 2>&1'])
-def events():
-    time.sleep(0.15); return [json.loads(l) for l in open('/run/hostgate/ev.log').read().split('\n') if l.startswith('{')]
+lg = start_log()
 def hello(name, **kw): return mk.hello(mk.std_exts(name=name, **kw))
 pq = mk.ext(51, mk.u16(1216 + 32 + 8) + b'\x11\xec' + mk.u16(1216) + os.urandom(1216) + b'\x00\x1d' + mk.u16(32) + os.urandom(32))
 pad = mk.ext(21, bytes(300))
@@ -23,19 +21,19 @@ def t(tag, port, segs, want_acc, want_reply, want, gap=0.05, wait=0.8):
     check(tag, ok, (d, got[:20], fmt_d(sd)))
 
 sh('ip link set lo mtu 1492'); lo_gso(0)
-# ---- mode 0: today's behaviour + log ----
+# ---- mode 0: truncated first segments pass unjudged, but the event is logged ----
 mode(0)
 t('mode0 Chrome-shape unknown SNI: fail-open, reaches server', 443, [chrome(U)], 1, True, {'pass_trunc': 1, 'drop_name': 0})
-e = events(); check('mode0: one event with the first segment', len(e) == 1 and e[0]['verdict'] == 'pass_trunc' and e[0]['plen'] == 1440 and e[0]['rec'] == len(chrome(U)) - 5 and e[0]['dport'] == 443, e and {k: v for k, v in e[0].items() if k != 'hex'})
+e = wait_event(lambda x: x['verdict'] == 'pass_trunc') or []; check('mode0: one event with the first segment', len(e) == 1 and e[0]['verdict'] == 'pass_trunc' and e[0]['plen'] == 1440 and e[0]['rec'] == len(chrome(U)) - 5 and e[0]['dport'] == 443, e and {k: v for k, v in e[0].items() if k != 'hex'})
 log('  event: %s hex[:40]=%s' % ({k: v for k, v in e[0].items() if k != 'hex'}, e[0]['hex'][:40]))
-# ---- mode 3: judge follow-up segments ----
+# ---- shadow (1): judge follow-up segments, drop nothing; then strict (3) ----
 mode(1)
 t('shadow: Chrome-shape unknown SNI is judged and counted but served', 443, [chrome(U)], 1, True, {'pass_trunc': 1, 'drop_name': 1, 'drop_flow': 0})
 t('shadow: split request, unknown Host, served', 80, [b'GET / HTTP/1.1\r\n', b'Host: ' + U.encode() + b'\r\n\r\n'], 1, True, {'drop_name': 1, 'drop_flow': 0})
 mode(3)
 t('Chrome-shape PQ hello, allowed SNI in 2nd segment: served', 443, [chrome(A)], 1, True, {'pass_trunc': 1, 'pass_ok2': 1})
 t('Chrome-shape PQ hello, unknown SNI in 2nd segment: accepted but hello never completes', 443, [chrome(U)], 1, False, {'pass_trunc': 1, 'drop_name': 1})
-e = events(); check('stage-1 event carries the reassembled hello with the name', e[-1]['stage'] == 1 and e[-1]['verdict'] == 'drop_name' and U.encode().hex() in e[-1]['hex'] and e[-1]['segs'] == 2, {k: v for k, v in e[-1].items() if k != 'hex'})
+e = wait_event(lambda x: x['stage'] == 1 and x['verdict'] == 'drop_name' and U.encode().hex() in x['hex']) or [{}]; check('stage-1 event carries the reassembled hello with the name', e[-1]['stage'] == 1 and e[-1]['verdict'] == 'drop_name' and U.encode().hex() in e[-1]['hex'] and e[-1]['segs'] == 2, {k: v for k, v in e[-1].items() if k != 'hex'})
 t('hello split at byte 60, allowed', 443, [hello(A)[:60], hello(A)[60:]], 1, True, {'pass_ok2': 1})
 t('hello split at byte 60, unknown', 443, [hello(U)[:60], hello(U)[60:]], 1, False, {'drop_name': 1})
 t('hello split inside the SNI name, unknown', 443, [mk.hello([mk.sni_ext(U)])[:70], mk.hello([mk.sni_ext(U)])[70:]], 1, False, {'drop_name': 1})
@@ -52,10 +50,10 @@ t('no Host header at all: still pass_nohost', 80, [b'GET / HTTP/1.1\r\n\r\n'], 1
 mode(2)
 h = hello(U); t('mode2: 6 tiny segments, fail open at the limit', 443, [h[:10], h[10:20], h[20:30], h[30:40], h[40:50], h[50:]], 1, True, {'drop_trunc': 0, 'drop_name': 0})
 mode(3)
-# established flows after a verdict
+# intent: flows that were judged (or never pending) keep working: full TLS, a real PQ hello, keep-alive after a split request, a big POST
 cctx = ssl.create_default_context(); cctx.check_hostname = False; cctx.verify_mode = ssl.CERT_NONE
 s = socket.create_connection(('127.0.0.1', 443), timeout=3); w = cctx.wrap_socket(s, server_hostname=A)
-w.sendall(http_req(A)); got = w.recv(4096); w.close(); check('full TLS GET (python ssl) in mode 2', got.startswith(b'HTTP/1.1 200'), got[:30])
+w.sendall(http_req(A)); got = w.recv(4096); w.close(); check('full TLS GET (python ssl) in mode 3', got.startswith(b'HTTP/1.1 200'), got[:30])
 out = sh('openssl s_client -connect 127.0.0.1:443 -servername %s -groups X25519MLKEM768 </dev/null 2>&1 | grep -E "Negotiated|group|Verification|New," | head -4' % A)
 s0 = stats(); out2 = sh('openssl s_client -connect 127.0.0.1:443 -servername %s -groups X25519MLKEM768 -msg </dev/null 2>&1 | grep -E "ClientHello|New," | head -3' % A); sd = sdelta(s0, stats())
 check('openssl s_client X25519MLKEM768 real PQ hello (MTU 1492) completes', 'TLSv1.3' in out + out2, (out + out2).replace('\n', ' | ')[:300] + ' :: ' + fmt_d(sd))
@@ -63,13 +61,13 @@ s0 = stats(); s = csock(80, timeout=3); s.sendall(b'GET / HTTP/1.1\r\n'); time.s
 for i in range(3): s.sendall(http_req(A, path='/%d' % i)); ok &= s.recv(4096).startswith(b'HTTP/1.1 200')
 s.sendall(http_req(A, method='POST', hdrs=['Content-Length: 200000'], body=os.urandom(200000))); r = s.recv(4096); s.close()
 check('split first request, then keep-alive requests and a 200 kB POST on the same flow', ok and r.startswith(b'HTTP/1.1 200'), (ok, r[:30], fmt_d(sdelta(s0, stats()))))
-# denied flow: what the client and the server see
+# intent: a denied split hello leaves one ESTABLISHED server socket until the client resets, and the RST gets through
 s0 = stats(); a0 = acc(443); s = csock(443, timeout=3); s.sendall(chrome(U)); time.sleep(3.0)
 def est(): return sum(1 for l in open('/proc/net/tcp').read().split('\n')[1:] if len(l.split()) > 3 and l.split()[3] == '01' and l.split()[1].endswith(':01BB'))
 e1 = est(); sd = sdelta(s0, stats()); s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); s.close(); time.sleep(0.3)
 log('  denied split hello after 3 s: server ESTABLISHED socks on 443=%d, stats %s (drop_flow = client retransmits of segment 2)' % (e1, fmt_d(sd)))
 check('denied split flow: the client RST still reaches the server socket (data-less segments pass)', e1 == 1 and est() == 0, (e1, est()))
-# GSO on: the whole hello is one skb, judged on the listener -> never accepted
+# intent: with GSO/GRO the whole hello is one skb, judged on the listener -> never accepted
 sh('ip link set lo mtu 65536'); lo_gso(1)
 t('GSO/GRO-merged Chrome-shape unknown hello: judged on the listener, not accepted', 443, [chrome(U)], 0, False, {'drop_name': 1, 'pass_trunc': 0})
 sh('ip link set lo mtu 1492'); lo_gso(0)
