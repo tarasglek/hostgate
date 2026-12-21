@@ -483,8 +483,15 @@ int hostgate(struct __sk_buff *skb)
 	r = (port == 443) ? tls(s, n) : http(s, n);
 #endif
 	if (listen) {
+		__u32 m = r == ST_PASS_TRUNC ? tget(0) : 0;
+		if (m && plen >= WIN) {
+			/* the window is already full (one GRO-merged skb): no follow-up segment will come to decide, so apply the limit now, no pending entry */
+			r = m >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+			emit(s, r, 1);
+			return done(r);
+		}
 		emit(s, r, 0);
-		if (r == ST_PASS_TRUNC && tget(0))
+		if (m)
 			bpf_map_update_elem(&pend, &k, s, BPF_ANY);
 		return done(r);
 	}

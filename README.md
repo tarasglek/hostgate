@@ -77,6 +77,8 @@ Caddy has already accepted the connection, so a denied flow is held by Caddy unt
 | 2 | dropped from the segment that completes a denied name (`drop_flow` for the rest), fail open at the limits |
 | 3 | also dropped at the limits (`drop_trunc`: 4096 bytes or 4 segments without a name) |
 
+A first skb that already fills the 4096-byte window without a name (a GRO-merged request) gets the limit at once on the listener: `drop_trunc` in mode 3, else `pass_trunc`, logged at stage 1 with `segs` 1, no pending entry.
+
 `enforce 0` overrides the mode: nothing is dropped. Log mask `tcfg[1]`: bits 0-15 = stage-0 (listener) verdicts, bits 16-31 = stage-1 (follow-up) verdicts; `emit()` tests
 bit `verdict + 16 * stage`. `all` = both halves (0x3fff3fff), `none` = 0. Listener `drop_name` etc. are ~95k events/day on a
 busy host, so the default `trunc` = 0x1df00100 logs only stage-0 `pass_trunc` and, at stage 1, `drop_name drop_nosni drop_notls
