@@ -27,7 +27,8 @@ enum {
 	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_PASS_OOO, ST_MAX
 };
 
-/* event header; also the reassembly state of a pending flow. An event is this header followed by h.len bytes of buf. */
+/* event header; also the reassembly state of a pending flow. An event is this header followed by h.len bytes of buf.
+ * A name-only event (pad = EV_NAME, len 0) is this header followed by KEYSZ bytes: the parsed name, NUL padded. */
 struct hdr {
 	__u64 ts;
 	__u8 saddr[16];
@@ -36,6 +37,8 @@ struct hdr {
 	__u16 len, plen;	/* bytes in buf; payload length of the first segment */
 	__u8 verdict, stage, segs, pad;
 };
+#define EV_NAME 1
+#define LOG_NAME (1u << 15)	/* tcfg[1] bit: name-only event for a stage-0 drop_name (the full one, bit ST_DROP_NAME, wins) */
 struct fkey { __u8 saddr[16]; __u16 sport, dport; };
 
 struct scratch {
@@ -351,6 +354,23 @@ static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage)
 	bpf_ringbuf_output(&events, s, sizeof(struct hdr) + sz, 0);
 }
 
+/* stage-0 drop_name, name only: no bytes, so it is cheap enough to log every one by default */
+static __always_inline void emit_name(struct scratch *s)
+{
+	struct hdr *e = bpf_ringbuf_reserve(&events, sizeof(struct hdr) + KEYSZ, 0);
+
+	if (!e)
+		return;
+	__builtin_memcpy(e, &s->h, sizeof(struct hdr));
+	e->ts = bpf_ktime_get_ns();
+	e->verdict = ST_DROP_NAME;
+	e->stage = 0;
+	e->len = 0;
+	e->pad = EV_NAME;
+	__builtin_memcpy((__u8 *)(e + 1), s->key, KEYSZ);
+	bpf_ringbuf_submit(e, 0);
+}
+
 SEC("cgroup_skb/ingress")
 int hostgate(struct __sk_buff *skb)
 {
@@ -441,6 +461,7 @@ int hostgate(struct __sk_buff *skb)
 		s->h.plen = plen > 0xffff ? 0xffff : plen;
 		s->h.segs = 1;
 		s->oset = 0;
+		s->key[0] = 0;	/* a drop_name before the name is copied (too long, trailing dot) logs "", not an earlier packet's name */
 	} else {
 		__u32 skip, take, len;
 
@@ -538,7 +559,10 @@ int hostgate(struct __sk_buff *skb)
 			emit(s, r, 1);
 			return done(r);
 		}
-		emit(s, r, 0);
+		if (r == ST_DROP_NAME && (tget(1) & ((1u << ST_DROP_NAME) | LOG_NAME)) == LOG_NAME)
+			emit_name(s);
+		else
+			emit(s, r, 0);
 		if (m)
 			bpf_map_update_elem(&pend, &k, s, BPF_ANY);
 		return done(r);
