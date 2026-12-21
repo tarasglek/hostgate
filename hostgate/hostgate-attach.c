@@ -42,7 +42,7 @@ int main(int argc, char **argv)
 	char path[256];
 	bpf_object__for_each_map(m, o) {
 		const char *n = bpf_map__name(m);
-		if (!strcmp(n, "names") || !strcmp(n, "stats") || !strcmp(n, "cfg") || !strcmp(n, "scratch")) {
+		if (!strcmp(n, "names") || !strcmp(n, "stats") || !strcmp(n, "cfg") || !strcmp(n, "scratch") || !strcmp(n, "tcfg") || !strcmp(n, "events") || !strcmp(n, "pend") || !strcmp(n, "flow")) {
 			snprintf(path, sizeof path, "%s/%s", pin, n);
 			bpf_map__set_pin_path(m, path);   /* libbpf reuses an existing pin */
 		}

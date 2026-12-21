@@ -17,7 +17,7 @@
 /* Order must match the ST_* enum in hostgate.bpf.c. */
 static const char *names[] = {
 	"pass_other", "pass_syn", "drop_empty", "pass_ok", "drop_name", "drop_nosni",
-	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost",
+	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow",
 };
 #define NST (sizeof names / sizeof *names)
 

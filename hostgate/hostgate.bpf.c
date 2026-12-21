@@ -15,17 +15,32 @@
 #define TLS_EXTS 64
 #endif
 
-#define WIN 2048
+#define WIN 4096
+#define SEG 2048	/* most bytes taken from one follow-up segment */
+#define MAXSEG 4
 #define M (WIN - 1)
 #define KEYSZ 128
 
 enum {
 	ST_PASS_OTHER, ST_PASS_SYN, ST_DROP_EMPTY, ST_PASS_OK, ST_DROP_NAME, ST_DROP_NOSNI,
-	ST_DROP_NOTLS, ST_DROP_NOTHTTP, ST_PASS_TRUNC, ST_PASS_NOHOST, ST_MAX
+	ST_DROP_NOTLS, ST_DROP_NOTHTTP, ST_PASS_TRUNC, ST_PASS_NOHOST,
+	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_MAX
 };
 
+/* event header; also the reassembly state of a pending flow. An event is this header followed by h.len bytes of buf. */
+struct hdr {
+	__u64 ts;
+	__u8 saddr[16];
+	__u16 sport, dport;
+	__u32 exp;		/* next expected seq */
+	__u16 len, plen;	/* bytes in buf; payload length of the first segment */
+	__u8 verdict, stage, segs, pad;
+};
+struct fkey { __u8 saddr[16]; __u16 sport, dport; };
+
 struct scratch {
-	__u8 buf[WIN];
+	struct hdr h;
+	__u8 buf[WIN + SEG];
 	__u8 key[KEYSZ];
 };
 
@@ -57,6 +72,34 @@ struct {
 	__type(value, struct scratch);
 } scratch SEC(".maps");
 
+/* tcfg[0]: 0 = truncated first segments pass unjudged (old behaviour), 1 = shadow: judge follow-up segments, count and log, drop nothing,
+ * 2 = drop on a name verdict, fail open at the limits, 3 = also drop at the limits. tcfg[1]: bit mask of verdicts to log to `events`. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, __u32);
+} tcfg SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct fkey);
+	__type(value, struct scratch);
+} pend SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u32);	/* 1 = judged, pass; 2 = judged, drop data */
+} flow SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 1 << 18);
+} events SEC(".maps");
+
 static __always_inline void bump(__u32 idx)
 {
 	__u64 *c = bpf_map_lookup_elem(&stats, &idx);
@@ -68,7 +111,8 @@ static __always_inline int done(__u32 idx)
 {
 	bump(idx);
 	switch (idx) {
-	case ST_DROP_EMPTY: case ST_DROP_NAME: case ST_DROP_NOSNI: case ST_DROP_NOTLS: case ST_DROP_NOTHTTP: {
+	case ST_DROP_EMPTY: case ST_DROP_NAME: case ST_DROP_NOSNI: case ST_DROP_NOTLS: case ST_DROP_NOTHTTP:
+	case ST_DROP_OOO: case ST_DROP_TRUNC: case ST_DROP_FLOW: {
 		__u32 z = 0;
 		__u32 *e = bpf_map_lookup_elem(&cfg, &z);
 		return (e && *e) ? 0 : 1;
@@ -252,10 +296,8 @@ static __always_inline int http(struct scratch *s, __u32 n)
 		return ST_DROP_NOTHTTP;
 	}
 	bpf_loop(n, scan_cb, &sc, 0);
-	if (sc.res == SC_NOHOST) {
-		bump(ST_PASS_NOHOST);
-		return ST_PASS_TRUNC;
-	}
+	if (sc.res == SC_NOHOST)
+		return ST_PASS_NOHOST;
 	if (sc.res != SC_FOUND)
 		return ST_PASS_TRUNC;
 
@@ -278,6 +320,27 @@ static __always_inline int http(struct scratch *s, __u32 n)
 	return lookup(s);
 }
 
+static __always_inline __u32 tget(__u32 i)
+{
+	__u32 *v = bpf_map_lookup_elem(&tcfg, &i);
+	return v ? *v : 0;
+}
+
+static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage)
+{
+	__u32 sz;
+
+	if (!((tget(1) >> r) & 1))
+		return;
+	s->h.ts = bpf_ktime_get_ns();
+	s->h.verdict = r;
+	s->h.stage = stage;
+	sz = s->h.len;
+	if (sz > WIN)
+		sz = WIN;
+	bpf_ringbuf_output(&events, s, sizeof(struct hdr) + sz, 0);
+}
+
 SEC("cgroup_skb/ingress")
 int hostgate(struct __sk_buff *skb)
 {
@@ -285,16 +348,27 @@ int hostgate(struct __sk_buff *skb)
 	void *data, *end;
 	struct tcphdr *tcp;
 	struct scratch *s;
-	__u32 hl, thl, poff, plen, n, port, z = 0, r;
+	struct fkey k = {};
+	__u64 n64;
+	__u32 hl, thl, poff, plen, n, port, z = 0, r, listen, mode = 0, seq, *fl, one = 1, two = 2;
 
 	if (!sk)
 		goto other;
 	sk = bpf_sk_fullsock(sk);
-	if (!sk || sk->state != BPF_TCP_LISTEN)
+	if (!sk)
 		goto other;
 	port = sk->src_port;
 	if (port != 80 && port != 443)
 		goto other;
+	listen = sk->state == BPF_TCP_LISTEN;
+	if (!listen) {
+		mode = tget(0);
+		if (!mode)
+			goto other;
+		fl = bpf_sk_storage_get(&flow, sk, 0, 0);
+		if (fl && *fl == 1)
+			goto other;	/* judged: the whole cost for an established flow */
+	}
 
 	data = (void *)(long)skb->data;
 	end = (void *)(long)skb->data_end;
@@ -308,34 +382,98 @@ int hostgate(struct __sk_buff *skb)
 			hl = ip->ihl * 4;
 			if (hl < 20)
 				goto other;
+			__builtin_memcpy(k.saddr, &ip->saddr, 4);
 		} else if (ip->version == 6) {
 			struct ipv6hdr *ip6 = data;
 			if ((void *)(ip6 + 1) > end || ip6->nexthdr != IPPROTO_TCP)
 				goto other;
 			hl = 40;
+			__builtin_memcpy(k.saddr, &ip6->saddr, 16);
 		} else
 			goto other;
 	}
 	tcp = data + hl;
 	if ((void *)(tcp + 1) > end)
 		goto other;
-	if (tcp->syn || tcp->rst)
+	k.sport = tcp->source;
+	k.dport = tcp->dest;
+	seq = __builtin_bswap32(tcp->seq);
+	if (listen && (tcp->syn || tcp->rst))
 		return done(ST_PASS_SYN);
 	thl = tcp->doff * 4;
 	poff = hl + thl;
-	if (skb->len <= poff)
-		return done(ST_DROP_EMPTY);
+	if (skb->len <= poff) {
+		if (listen)
+			return done(ST_DROP_EMPTY);
+		goto other;	/* ACK, FIN, RST of an established flow: no data, always pass */
+	}
 	plen = skb->len - poff;
 	asm volatile("" : "+r"(plen));	/* hide skb->len > poff from clang: the verifier cannot derive plen >= 1 */
 	if (plen < 1)
-		return done(ST_DROP_EMPTY);
-	n = plen > WIN ? WIN : plen;
+		goto other;
 
-	s = bpf_map_lookup_elem(&scratch, &z);
-	if (!s)
-		return 1;
-	if (bpf_skb_load_bytes(skb, poff, s->buf, n) < 0)
-		return done(ST_PASS_TRUNC);
+	if (listen) {
+		n = plen > WIN ? WIN : plen;
+		s = bpf_map_lookup_elem(&scratch, &z);
+		if (!s)
+			return 1;
+		n64 = n;
+		asm volatile("" : "+r"(n64));
+		if (n64 < 1 || n64 > WIN)
+			return 1;
+		if (bpf_skb_load_bytes(skb, poff, s->buf, n64) < 0)
+			return done(ST_PASS_TRUNC);
+		__builtin_memcpy(s->h.saddr, k.saddr, 16);
+		s->h.sport = k.sport;
+		s->h.dport = k.dport;
+		s->h.exp = seq + plen;
+		s->h.len = n;
+		s->h.plen = plen > 0xffff ? 0xffff : plen;
+		s->h.segs = 1;
+	} else {
+		__u32 skip, take, len;
+
+		if (fl)		/* *fl == 2: judged, denied */
+			return done(ST_DROP_FLOW);
+		s = bpf_map_lookup_elem(&pend, &k);
+		if (!s) {	/* first data segment was judged on the listener */
+			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
+			goto other;
+		}
+		skip = s->h.exp - seq;
+		if ((__s32)skip < 0) {
+			if (mode >= 2)
+				return done(ST_DROP_OOO);
+			bump(ST_DROP_OOO);	/* shadow: the segment passes, so the flow cannot be judged any more */
+			bpf_map_delete_elem(&pend, &k);
+			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
+			return 1;
+		}	/* a hole before this segment: the client retransmits in order */
+		if (skip >= plen)
+			goto other;			/* duplicate of bytes already seen */
+		len = s->h.len;
+		take = plen - skip;
+		if (take > SEG)
+			take = SEG;
+		if (len >= WIN)
+			goto limit;
+		n64 = take;
+		asm volatile("" : "+r"(n64));
+		if (n64 < 1 || n64 > SEG)
+			goto other;
+		if (bpf_skb_load_bytes(skb, poff + skip, s->buf + (len & M), n64) < 0)
+			goto other;
+		len += take;
+		s->h.len = len > WIN ? WIN : len;
+		s->h.exp = seq + plen;
+		s->h.segs++;
+		n = s->h.len;
+	}
+	n64 = n;
+	asm volatile("" : "+r"(n64));
+	if (n64 < 1 || n64 > WIN)
+		goto other;
+	n = n64;
 #if defined(SKIP_HTTP)
 	r = (port == 443) ? tls(s, n) : ST_PASS_OK;
 #elif defined(SKIP_TLS)
@@ -343,6 +481,30 @@ int hostgate(struct __sk_buff *skb)
 #else
 	r = (port == 443) ? tls(s, n) : http(s, n);
 #endif
+	if (listen) {
+		emit(s, r, 0);
+		if (r == ST_PASS_TRUNC && tget(0))
+			bpf_map_update_elem(&pend, &k, s, BPF_ANY);
+		return done(r);
+	}
+	if (r == ST_PASS_TRUNC) {
+		if (s->h.len < WIN && s->h.segs < MAXSEG)
+			return done(ST_PASS_TRUNC);	/* still no name: this segment passes, the flow stays pending */
+limit:
+		r = mode >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+	} else if (r == ST_PASS_OK)
+		r = ST_PASS_OK2;
+	emit(s, r, 1);
+	bpf_map_delete_elem(&pend, &k);
+	{
+		__u32 *e = bpf_map_lookup_elem(&cfg, &z);
+		int drop = r != ST_PASS_OK2 && r != ST_PASS_TRUNC && r != ST_PASS_NOHOST && e && *e && mode >= 2;
+		bpf_sk_storage_get(&flow, sk, drop ? &two : &one, BPF_SK_STORAGE_GET_F_CREATE);
+		if (!drop) {
+			bump(r);
+			return 1;
+		}
+	}
 	return done(r);
 other:
 #if COUNT_OTHER

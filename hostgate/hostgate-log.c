@@ -1,0 +1,46 @@
+// hostgate-log.c - print hostgate events (one JSON line each) from the pinned ring buffer. usage: hostgate-log [PIN_DIR]
+// An event is struct hdr + the first bytes of the flow (first segment at stage 0, reassembled bytes at stage 1).
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <arpa/inet.h>
+#include <bpf/libbpf.h>
+#include <bpf/bpf.h>
+
+struct hdr { __u64 ts; __u8 saddr[16]; __u16 sport, dport; __u32 exp; __u16 len, plen; __u8 verdict, stage, segs, pad; };
+static const char *vn[] = { "pass_other", "pass_syn", "drop_empty", "pass_ok", "drop_name", "drop_nosni", "drop_notls", "drop_nothttp",
+	"pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow" };
+
+static int ev(void *ctx, void *data, size_t sz)
+{
+	struct hdr *h = data;
+	const __u8 *b = (const __u8 *)(h + 1);
+	char ip[64];
+	size_t n = sz - sizeof *h < h->len ? sz - sizeof *h : h->len;
+	static const __u8 z[12];
+
+	(void)ctx;
+	if (sz < sizeof *h) return 0;
+	inet_ntop(memcmp(h->saddr + 4, z, 12) ? AF_INET6 : AF_INET, h->saddr, ip, sizeof ip);
+	printf("{\"t\":%ld,\"src\":\"%s\",\"sport\":%u,\"dport\":%u,\"verdict\":\"%s\",\"stage\":%u,\"segs\":%u,\"plen\":%u,\"len\":%u",
+	       (long)time(NULL), ip, ntohs(h->sport), ntohs(h->dport), h->verdict < 14 ? vn[h->verdict] : "?", h->stage, h->segs, h->plen, h->len);
+	if (ntohs(h->dport) == 443 && n >= 9)
+		printf(",\"rec\":%u,\"hs\":%u", b[3] << 8 | b[4], b[6] << 16 | b[7] << 8 | b[8]);
+	printf(",\"hex\":\"");
+	for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+	printf("\"}\n");
+	fflush(stdout);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	char path[256];
+	snprintf(path, sizeof path, "%s/events", argc > 1 ? argv[1] : "/sys/fs/bpf/hostgate");
+	int fd = bpf_obj_get(path);
+	if (fd < 0) { perror(path); return 1; }
+	struct ring_buffer *rb = ring_buffer__new(fd, ev, NULL, NULL);
+	if (!rb) { perror("ring_buffer__new"); return 1; }
+	while (ring_buffer__poll(rb, -1) >= 0 || 1) ;
+	return 0;
+}
