@@ -22,17 +22,18 @@ check('attach defaults: mode 1, mask 0x5df08100 (stage-0 pass_trunc, n:drop_name
 rc, out = attach('-e 0 -m 3 -l all'); check('attach -m 3 -l all', rc == 0 and tcfg() == (3, 0x7fffffff), (rc, tcfg(), out))
 rc, out = attach('-e 0 -m 0 -l none'); check('attach -m 0 -l none', rc == 0 and tcfg() == (0, 0), (rc, tcfg(), out))
 rc, out = attach('-e 0 -m 2 -l pass_trunc,drop_name'); check('attach -m 2 -l pass_trunc,drop_name', rc == 0 and tcfg() == (2, 0x110), (rc, tcfg(), out))
+rc, out = attach('-e 0 -m 4'); check('attach -m 4 (hold): accepted, tcfg[0] = 4, the held map pinned', rc == 0 and tcfg()[0] == 4 and os.path.exists(PIN + '/held'), (rc, tcfg(), out))
 rc, out = attach('-e 0 -l 0x30'); check('attach -l 0x30, no -m: mode back to the default 1 (attach always writes)', rc == 0 and tcfg() == (1, 0x30), (rc, tcfg(), out))
 # intent: a bad option is a usage error (rc 2) that changes nothing
 before = tcfg()
-for bad in ('-m 4', '-m x', '-l bogus', '-l 0x80000000', '-l f:bogus', '-l f:', '-l ""'):
+for bad in ('-m 5', '-m x', '-l bogus', '-l 0x80000000', '-l f:bogus', '-l f:', '-l ""'):
     rc, out = attach('-e 0 ' + bad); check('attach %s: usage error, tcfg unchanged' % bad, rc == 2 and tcfg() == before, (rc, tcfg(), out))
 
 # ---------- ctl: mode, log, stat ----------
 # intent: the setters write tcfg and stat reports it; a bad argument is rc 2 and changes nothing
-for m in (0, 1, 2, 3):
+for m in (0, 1, 2, 3, 4):
     rc, out = ctl('mode', str(m)); check('ctl mode %d' % m, rc == 0 and tcfg()[0] == m and out == 'mode %d\n' % m, (rc, tcfg(), out))
-for arg in ('4', '-1', 'x', '12', ''):
+for arg in ('5', '-1', 'x', '12', '44', ''):
     t0 = tcfg(); rc, out = ctl('mode', arg); check("ctl mode '%s': rc 2, unchanged" % arg, rc == 2 and tcfg() == t0, (rc, out))
 for arg, want in (('all', 0x7fffffff), ('n:drop_name', 0x8000), ('0x8000', 0x8000), ('drop_name,n:drop_name', 0x8010), ('none', 0), ('trunc', TRUNC), ('0x10', 0x10), ('272', 0x110), ('drop_name,pass_trunc', 0x110),
                   ('drop_name|pass_ok2', 0x410), ('pass_trunc,0x1', 0x101), ('pass_other,drop_flow', 0x2001),
@@ -43,7 +44,7 @@ for arg in ('bogus', 'drop_name,bogus', 'n:pass_ok', 'n:f:drop_name', 'f:n:drop_
 ctl('mode', '2'); ctl('log', 'trunc'); rc, out = ctl('enforce', '1')
 check('ctl enforce still works and leaves mode and mask alone', rc == 0 and enforce() == 1 and tcfg() == (2, TRUNC), (rc, enforce(), tcfg()))
 rc, out = ctl('stat'); L = out.strip().split('\n')
-check('ctl stat prints all 15 counters then enforce, mode, log', rc == 0 and [l.split()[0] for l in L[:15]] == STAT_NAMES and L[15:] == ['enforce 1', 'mode 2', 'log 0x5df08100 pass_trunc,n:drop_name,f:drop_name,f:drop_nosni,f:drop_notls,f:drop_nothttp,f:pass_trunc,f:pass_ok2,f:drop_ooo,f:drop_trunc,f:pass_ooo'], out)
+check('ctl stat prints all 16 counters (the last is drop_hold) then enforce, mode, log', rc == 0 and [l.split()[0] for l in L[:16]] == STAT_NAMES and STAT_NAMES[-1] == 'drop_hold' and L[16:] == ['enforce 1', 'mode 2', 'log 0x5df08100 pass_trunc,n:drop_name,f:drop_name,f:drop_nosni,f:drop_notls,f:drop_nothttp,f:pass_trunc,f:pass_ok2,f:drop_ooo,f:drop_trunc,f:pass_ooo'], out)
 rc, out = ctl('enforce', '0'); ctl('mode', '1')
 
 # ---------- load-list must not touch mode or mask ----------

@@ -7,7 +7,7 @@ libc = ctypes.CDLL(None, use_errno=True)
 SYS_bpf = 321
 PIN = '/sys/fs/bpf/hostgate'
 STAT_NAMES = ['pass_other', 'pass_syn', 'drop_empty', 'pass_ok', 'drop_name', 'drop_nosni', 'drop_notls',
-              'drop_nothttp', 'pass_trunc', 'pass_nohost', 'pass_ok2', 'drop_ooo', 'drop_trunc', 'drop_flow', 'pass_ooo']
+              'drop_nothttp', 'pass_trunc', 'pass_nohost', 'pass_ok2', 'drop_ooo', 'drop_trunc', 'drop_flow', 'pass_ooo', 'drop_hold']
 NCPU = 4
 
 def bpf(cmd, attr, size=64):
