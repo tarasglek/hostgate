@@ -1,0 +1,24 @@
+# Socket-activated host: replaces hostgate-log.service (see rb-allowlist.service here). Same unit, only the dependency lines differ: reverse-bin.socket instead of reverse-bin.service.
+# Print hostgate events (split hellos and requests: first segment, reassembled name, would-drop verdicts) as one JSON line each to the journal.
+# Runs as root: the ring buffer pin /sys/fs/bpf/hostgate/events is 0600 root. Read it with: journalctl -u hostgate-log -o cat
+# Join to Caddy's access log on src+sport = remote_ip+remote_port.
+# PartOf: a reverse-bin.socket restart restarts this reader, so it never holds a ring buffer that was removed and re-created (upgrade step).
+[Unit]
+Description=hostgate event log (eBPF ring buffer to journal)
+Wants=reverse-bin.socket
+After=reverse-bin.socket
+PartOf=reverse-bin.socket
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+ExecStart=/usr/local/lib/hostgate/hostgate-log /sys/fs/bpf/hostgate
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

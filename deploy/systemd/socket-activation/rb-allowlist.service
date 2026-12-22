@@ -1,0 +1,32 @@
+# Socket-activated host: replaces rb-allowlist.service (Wants=/After= on reverse-bin.service would start Caddy at boot; a drop-in cannot remove them).
+# Same unit, only the three dependency lines differ: it waits for reverse-bin.socket (hostgate attached, pins exist) and never starts Caddy.
+# Publish the allowed host names and load them into hostgate. Any error: exit 1, systemd restarts.
+# hostgate-canary: an unknown Host must get no answer, else hostgate is not attached (exit 1).
+[Unit]
+Description=reverse-bin host allowlist (hostgate)
+Wants=reverse-bin.socket
+After=reverse-bin.socket
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+User=rb-allowlist
+Group=rb-allowlist
+RuntimeDirectory=rb-allowlist
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/lib/hostgate/rb-allowlist \
+  --suffix-from /etc/default/reverse-bin \
+  --app-dir /var/lib/reverse-bin/apps \
+  --host-dir /etc/reverse-bin/sites.d \
+  --list /run/rb-allowlist/hosts \
+  --exec "/usr/local/lib/hostgate/hostgate-load-list /sys/fs/bpf/hostgate /run/rb-allowlist/hosts" \
+  --exec "/usr/local/lib/hostgate/hostgate-canary 127.0.0.1:80"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

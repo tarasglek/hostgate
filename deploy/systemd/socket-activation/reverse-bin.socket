@@ -1,0 +1,27 @@
+# Socket-activated reverse-bin (Caddy with caddy-idle-exit) behind hostgate. Fd order is what the Caddyfile binds: fd/3 :80, fd/4 :443, fdgram/5 UDP 443.
+# hostgate is attached to THIS unit's cgroup: systemd creates the listeners in the socket unit's cgroup, not the service's, and accepted
+# connections inherit it. The attach runs as ExecStartPre=, i.e. before the listeners exist, so there is no unfiltered window.
+# "+" = run as root, outside the sandbox. Maps are pinned in /sys/fs/bpf/hostgate and survive restarts. A restart makes a new cgroup, so the old
+# link pin is removed first. hostgate-attach resets enforce to 0 (an empty list must never drop everything), then the last published list is
+# loaded, which turns enforcement on. No list yet (first boot): rb-allowlist turns it on when it loads one.
+# -m 2: drop on a name verdict, also for a name that arrives in a later segment. A bare handshake and a denied name never start Caddy.
+# Install this unit INSTEAD of reverse-bin.service.d/hostgate.conf: that drop-in re-attaches at every Caddy start (and so at every idle wake-up),
+# removes the shared link pin, which unfilters this socket, and sets enforce 0, mode 1.
+# Also install rb-allowlist.service and hostgate-log.service from this directory instead of the stock ones: those have Wants=reverse-bin.service, which starts Caddy at boot.
+[Unit]
+Description=reverse-bin sockets (HTTP, HTTPS, HTTP/3) with hostgate
+Before=rb-allowlist.service
+
+[Socket]
+ListenStream=80
+ListenStream=443
+ListenDatagram=443
+ExecStartPre=+/bin/rm -f /sys/fs/bpf/hostgate/link
+ExecStartPre=+/usr/local/lib/hostgate/hostgate-attach -o /usr/local/lib/hostgate/hostgate.bpf.o -p /sys/fs/bpf/hostgate -c /sys/fs/cgroup/system.slice/reverse-bin.socket -e 0 -m 2 -l trunc
+ExecStartPre=+/bin/chmod o+x /sys/fs/bpf
+ExecStartPre=+/bin/chown rb-allowlist:rb-allowlist /sys/fs/bpf/hostgate/names /sys/fs/bpf/hostgate/cfg
+ExecStartPre=+/bin/chmod 0600 /sys/fs/bpf/hostgate/names /sys/fs/bpf/hostgate/cfg
+ExecStartPre=+/bin/sh -c 'test ! -s /run/rb-allowlist/hosts || exec /usr/local/lib/hostgate/hostgate-load-list /sys/fs/bpf/hostgate /run/rb-allowlist/hosts'
+
+[Install]
+WantedBy=sockets.target

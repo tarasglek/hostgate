@@ -1,0 +1,11 @@
+# Caddy started by reverse-bin.socket on the first connection, exits by itself when idle (caddy-idle-exit). Do not enable this unit, enable the socket.
+# Do not install reverse-bin.service.d/hostgate.conf with it (see reverse-bin.socket).
+[Unit]
+Description=reverse-bin (Caddy, socket activated)
+Requires=reverse-bin.socket
+After=reverse-bin.socket
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/caddy run --config /etc/caddy/Caddyfile
+Restart=on-failure
