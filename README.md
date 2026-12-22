@@ -157,6 +157,12 @@ Name-only events (0x5df08100) change no map: swap `hostgate.bpf.o`, `hostgate-at
 - systemd units: `deploy/systemd/` (reverse-bin drop-in attaches on each start; `rb-allowlist.service`, `hostgate-log.service`).
   Kill switch: `hostgate-ctl /sys/fs/bpf/hostgate enforce 0` (until the next list change or restart).
 
+## See also
+
+[caddy-idle-exit](https://github.com/tarasglek/caddy-idle-exit): Caddy exits when idle and systemd socket activation starts it again.
+hostgate keeps junk names from waking it. Untested together: with socket activation systemd creates the sockets,
+so check that the program is attached where they live before relying on it.
+
 ## License
 
 MIT
