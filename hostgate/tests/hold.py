@@ -99,9 +99,8 @@ def real(tag, port, fam, data, k, want, acc_n, serve, wait=None, nodelay=True, r
         if wait: wait_stat(s0, *wait)
         got = recv(s, 0.3); good = got == b''; dt = 0
     ti = tcp_info(s); n1 = netstat(); d = ctr(s0); a = acc(port) - a0
-    if sport: s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
-    s.close()
-    ok = match(d, want) and a == acc_n and good
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); s.close()   # RST: a denied client must not keep retransmitting into the next case's counters
+    ok = match(d, want) and (acc_n is ANY or a == acc_n) and good
     if rto_free:
         dn = {x: n1[x] - n0[x] for x in n1 if n1[x] != n0[x] and x in ('TCPTimeouts', 'TCPLossProbes', 'TCPFastRetrans', 'TCPLostRetransmit', 'TCPSackRecovery', 'TCPRackRecovery')}
         ok = ok and dn.get('TCPTimeouts', 0) == 0 and ti['backoff'] == 0
@@ -131,11 +130,21 @@ for fam in (4, 6):
 real('c: 3 segments, name in the 3rd, allowed', 80, 4, req(ALLOWED, 3000), 'A', {'drop_hold': 2, 'pass_ok2': 1}, 1, True, rto_free=True)
 real('c: 3 segments, name in the 3rd, denied', 80, 4, req(DENIED, 3000), 'D', {'drop_hold': 2, 'drop_name': 1, 'drop_flow': ANY}, 0, False, wait=('drop_flow', 1))
 
-# ================= d. fail open: a client that sends segment 1 and waits for its ACK (Nagle) =================
-# intent: the ACK of segment 1 never comes (it was held), the client's first retransmit is let through (child created, judged exactly as mode 2): allowed is served
+# ================= d. fail open: a client that has sent segment 1 and sends nothing more until it is ACKed =================
+# intent: Nagle client (2nd small write waits for the ACK of the 1st): not hung. The kernel folds the waiting write into the RTO retransmit, which then carries the name
+# and is judged at the listener (so a denied one is never accepted); acc is not asserted, it depends on that kernel detail
 HTTP1 = b'GET / HTTP/1.1\r\n'
-real('d: Nagle client, allowed: segment 1 alone, 2nd write waits for the ACK', 80, 4, [HTTP1, b'Host: ' + ALLOWED + b'\r\n\r\n'], 'A', {'drop_hold': 1, 'pass_ok2': 1}, 1, True, nodelay=False)
-real('d: Nagle client, denied: accepted, judged on the child (mode 2), no reply', 80, 4, [HTTP1, b'Host: ' + DENIED + b'\r\n\r\n'], 'D', {'drop_hold': 1, 'drop_name': 1, 'drop_flow': ANY}, 1, False, nodelay=False, wait=('drop_name', 1))
+real('d: Nagle client, allowed: served', 80, 4, [HTTP1, b'Host: ' + ALLOWED + b'\r\n\r\n'], 'A', {'drop_hold': 1, 'pass_ok2': 1}, ANY, True, nodelay=False)
+real('d: Nagle client, denied: no reply', 80, 4, [HTTP1, b'Host: ' + DENIED + b'\r\n\r\n'], 'D', {'drop_hold': 1, 'drop_name': 1, 'drop_flow': ANY}, ANY, False, nodelay=False, wait=('drop_name', 1))
+# intent: the client's rest only comes after the first RTO retransmit (pass_other = it passed): that retransmit carries nothing new, it is let through, the child judges the rest as mode 2
+def late(tag, k):
+    s0 = stats(); a0 = acc(80); s = csock(80, timeout=3); s.sendall(HTTP1); wait_stat(s0, 'pass_other', 1); s.sendall(b'Host: ' + nm(k) + b'\r\n\r\n')
+    if k == 'A': got = recv(s, 3.0, lambda b: b.endswith(served(ALLOWED)))
+    else: wait_stat(s0, 'drop_name', 1); got = recv(s, 0.3)
+    d = ctr(s0); a = acc(80) - a0; s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); s.close()
+    want = {'drop_hold': 1, 'pass_ok2': 1} if k == 'A' else {'drop_hold': 1, 'drop_name': 1, 'drop_flow': ANY}
+    check('%s [%s]' % (tag, k), match(d, want) and a == 1 and (got.endswith(served(ALLOWED)) if k == 'A' else got == b''), (fmt_d(d), a, got[:12]))
+late('d: 2nd write only after the retransmit of segment 1 passed: accepted, judged on the child', 'A'); late('d: 2nd write only after the retransmit of segment 1 passed: accepted, judged on the child', 'D')
 
 # ================= raw injection cases (IPv4) =================
 pendm = Map.get('pend')
@@ -168,9 +177,10 @@ FL = {'drop_flow': ANY}
 inject_case('e: seg1, seg1 again (seg 2 lost), seg2', 'A', [(0, C), (0, C), (C, N)], {'drop_hold': 1, 'pass_ok2': 1}, 1, N)
 inject_case('e: seg1, seg1 again (seg 2 lost), seg2', 'D', [(0, C), (0, C), (C, N)], {'drop_hold': 1, 'drop_name': 1}, 1, None)
 # ---- f. segment 2 before segment 1 ----
-# intent: segment 2 alone is judged as a first segment (not TLS: dropped, no state); segment 1 is then held and the resent segment 2 decides
-inject_case('f: seg2, seg1, seg2', 'A', [(C, N), (0, C), (C, N)], {'drop_notls': 1, 'drop_hold': 1, 'pass_ok2': 1}, 1, N)
-inject_case('f: seg2, seg1, seg2', 'D', [(C, N), (0, C), (C, N)], {'drop_notls': 1, 'drop_hold': 1, 'drop_name': 1}, 0, None)
+# intent: segment 2 alone is judged as a first segment (not TLS: dropped, no state); segment 1 is then held and the resent segment 2 decides;
+# allowed: segment 1 then reaches the child by the client's retransmit (the injected tail)
+inject_case('f: seg2, seg1, seg2, (seg1)', 'A', [(C, N), (0, C), (C, N), (0, C)], {'drop_notls': 1, 'drop_hold': 1, 'pass_ok2': 1}, 1, N)
+inject_case('f: seg2, seg1, seg2, (seg1)', 'D', [(C, N), (0, C), (C, N), (0, C)], {'drop_notls': 1, 'drop_hold': 1, 'drop_name': 1, 'drop_flow': 1}, 0, None)
 # ---- g. hole: 1, 3, 2 ----
 # intent: segment 3 ahead of the held bytes is dropped (drop_ooo), segment 2 joins (still no name: held), the resent segment 3 decides;
 # allowed: the client then retransmits 1 and 2 to the child (the injected tail of the plan); denied: those hit the dropped flow
@@ -232,10 +242,11 @@ check('m: held flow, request sock expired, retransmit: not accepted', a == 0 and
 sysctl_w('net.ipv4.tcp_synack_retries', old)
 
 # ================= n. enforce 0 =================
-# intent: mode 4 with enforce 0 holds and drops nothing: a denied split name is served and only counted
+# intent: mode 4 with enforce 0 holds and drops nothing. (Enforce 0 also passes the bare handshake ACK, so the child exists before the data and the program
+# sees no listener segment at all, in every mode: both names are served and no counter moves.)
 set_enforce(0)
-real('n: enforce 0, allowed split: served, nothing held', 443, 4, sw(LATE, 'A'), 'A', {'pass_trunc': 1, 'pass_ok2': 1}, 1, True)
-real('n: enforce 0, denied split: served too, drop_name counted', 443, 4, sw(LATE, 'D'), 'D', {'pass_trunc': 1, 'drop_name': 1}, 1, True)
+real('n: enforce 0, allowed split: served, nothing held', 443, 4, sw(LATE, 'A'), 'A', {}, 1, True)
+real('n: enforce 0, denied split: served too, nothing held or dropped', 443, 4, sw(LATE, 'D'), 'D', {}, 1, True)
 set_enforce(1)
 
 # ================= timer: the held entry disappears =================
