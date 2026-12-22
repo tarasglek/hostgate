@@ -129,6 +129,10 @@ retransmission timeout, or loses segment 2 and its probe. The list trusts the so
 stops ordinary split hellos, not someone who aims at it. A complete first segment that the parser cannot decide (over 64 extensions before the
 name, hello continued in another TLS record) waits for one retransmit. A new connection on the same address and port within 70 s is taken for the old one if
 its sequence number lands within 64 KiB of it (1 in 65536). `enforce 0` holds nothing. The `pass_trunc` event is still logged for a held segment.
+
+What reached the server undecided is a log scan: a stage-0 `pass_trunc` line with `"held":1` was dropped; every other one got in, with `"resent":1` if it
+was held first and then let through (retransmit, or bytes evicted):
+`journalctl -u hostgate-log -o cat --since -1d | grep '"verdict":"pass_trunc","stage":0' | grep -v '"held":1'`
 There is no separate shadow mode: in mode 1, stage-1 `drop_name` events are the flows mode 4 would stop, and `pass_ok2` events are the allowed clients that would pay.
 
 Holes: mode 2 drops a segment that arrives after a hole (`drop_ooo`) and judges the in-order resend. Shadow (mode 1, or

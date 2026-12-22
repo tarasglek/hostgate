@@ -46,6 +46,8 @@ def main():
         if not line.startswith('{'):
             continue
         e = json.loads(line)
+        if 'hex' not in e:                   # name-only event: not a split first segment
+            continue
         f = flows.setdefault((e['src'], e['sport']), {'dport': e['dport'], 't': e['t'], 'ev': []})
         b = bytes.fromhex(e['hex'])
         e['name'] = sni(b) if e['dport'] == 443 else host(b)

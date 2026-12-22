@@ -13,6 +13,8 @@
 
 struct hdr { __u64 ts; __u8 saddr[16]; __u16 sport, dport; __u32 exp; __u16 len, plen; __u8 verdict, stage, segs, pad; };
 #define EV_NAME 1
+#define EV_HELD 2
+#define EV_RESENT 3
 #define KEYSZ 128	/* must equal KEYSZ in hostgate.bpf.c */
 
 /* the name as a JSON string: printable ASCII as is (\" and \\ escaped), any other byte as \u00XX (one code point per byte) */
@@ -40,6 +42,8 @@ static int ev(void *ctx, void *data, size_t sz)
 	inet_ntop(memcmp(h->saddr + 4, z, 12) ? AF_INET6 : AF_INET, h->saddr, ip, sizeof ip);
 	printf("{\"t\":%ld,\"src\":\"%s\",\"sport\":%u,\"dport\":%u,\"verdict\":\"%s\",\"stage\":%u,\"segs\":%u,\"plen\":%u,\"len\":%u",
 	       (long)time(NULL), ip, ntohs(h->sport), ntohs(h->dport), h->verdict < NST ? names[h->verdict] : "?", h->stage, h->segs, h->plen, h->len);
+	if (h->pad == EV_HELD) printf(",\"held\":1");
+	if (h->pad == EV_RESENT) printf(",\"resent\":1");
 	if (h->pad == EV_NAME) {
 		printf(",\"name\":");
 		json_name(b, sz - sizeof *h < KEYSZ ? sz - sizeof *h : KEYSZ);

@@ -40,6 +40,8 @@ struct hdr {
 	__u8 verdict, stage, segs, pad;
 };
 #define EV_NAME 1
+#define EV_HELD 2	/* pad of a stage-0 pass_trunc event: this first segment was held (dropped). Without it the connection reached the server undecided */
+#define EV_RESENT 3	/* same: a held flow was let through, by a retransmit or because its bytes were evicted */
 #define LOG_NAME (1u << 15)	/* tcfg[1] bit: name-only event for a stage-0 drop_name (the full one, bit ST_DROP_NAME, wins) */
 struct fkey { __u8 saddr[16]; __u16 sport, dport; };
 /* mode 4 (hold): a flow whose first segment had no name yet. HELD = that segment is stored in `pend` and was dropped (no child exists), DENY = judged and
@@ -367,7 +369,7 @@ static __always_inline __u32 tget(__u32 i)
 	return v ? *v : 0;
 }
 
-static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage)
+static __always_inline void emit_f(struct scratch *s, __u32 r, __u32 stage, __u8 pad)
 {
 	__u32 sz;
 
@@ -376,11 +378,14 @@ static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage)
 	s->h.ts = bpf_ktime_get_ns();
 	s->h.verdict = r;
 	s->h.stage = stage;
+	s->h.pad = pad;
 	sz = s->h.len;
 	if (sz > WIN)
 		sz = WIN;
 	bpf_ringbuf_output(&events, s, sizeof(struct hdr) + sz, 0);
 }
+
+static __always_inline void emit(struct scratch *s, __u32 r, __u32 stage) { emit_f(s, r, stage, 0); }
 
 /* stage-0 drop_name, name only: no bytes, so it is cheap enough to log every one by default */
 static __always_inline void emit_name(struct scratch *s)
@@ -397,6 +402,24 @@ static __always_inline void emit_name(struct scratch *s)
 	e->pad = EV_NAME;
 	__builtin_memcpy((__u8 *)(e + 1), s->key, KEYSZ);
 	bpf_ringbuf_submit(e, 0);
+}
+
+/* an event without bytes (segs 0, len 0) */
+static __always_inline void emit_bare(const struct fkey *k, __u32 seq, __u32 plen, __u32 r, __u32 stage, __u8 pad)
+{
+	__u32 z = 0;
+	struct scratch *s = bpf_map_lookup_elem(&scratch, &z);
+
+	if (!s)
+		return;
+	__builtin_memcpy(s->h.saddr, k->saddr, 16);
+	s->h.sport = k->sport;
+	s->h.dport = k->dport;
+	s->h.exp = seq + plen;
+	s->h.len = 0;
+	s->h.plen = plen > 0xffff ? 0xffff : plen;
+	s->h.segs = 0;
+	emit_f(s, r, stage, pad);
 }
 
 static int held_expire(void *map, struct fkey *key, struct held_val *v)
@@ -602,23 +625,14 @@ int hostgate(struct __sk_buff *skb)
 		__u32 skip, take, len;
 
 		if (fl || (hv && hv->st == H_DENY)) {	/* *fl == 2: judged, denied. The event has no bytes (segs 0, len 0); plen = this segment's payload */
-			s = bpf_map_lookup_elem(&scratch, &z);
-			if (s) {
-				__builtin_memcpy(s->h.saddr, k.saddr, 16);
-				s->h.sport = k.sport;
-				s->h.dport = k.dport;
-				s->h.exp = seq + plen;
-				s->h.len = 0;
-				s->h.plen = plen > 0xffff ? 0xffff : plen;
-				s->h.segs = 0;
-				emit(s, ST_DROP_FLOW, 1);
-			}
+			emit_bare(&k, seq, plen, ST_DROP_FLOW, 1, 0);
 			return done(ST_DROP_FLOW);
 		}
 		s = bpf_map_lookup_elem(&pend, &k);
 		if (!s) {	/* first data segment was judged on the listener */
 			if (hv) {	/* held, but the bytes were evicted: let it through unjudged, like mode 2 does */
 				hv->st = H_PASS;
+				emit_bare(&k, seq, plen, ST_PASS_TRUNC, 0, EV_RESENT);
 				return done(ST_PASS_TRUNC);
 			}
 			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
@@ -650,8 +664,10 @@ int hostgate(struct __sk_buff *skb)
 				bump(ST_DROP_HOLD);
 				return 0;
 			}
-			if (hv)
+			if (hv) {
 				hv->st = H_PASS;	/* the first retransmit of a held flow passes (the client may be waiting for an ACK of it); pend stays: the child judges the rest */
+				emit_f(s, ST_PASS_TRUNC, 0, EV_RESENT);
+			}
 			goto other;			/* duplicate of bytes already seen */
 		}
 		len = s->h.len;
@@ -710,14 +726,17 @@ int hostgate(struct __sk_buff *skb)
 		}
 		if (r == ST_DROP_NAME && (tget(1) & ((1u << ST_DROP_NAME) | LOG_NAME)) == LOG_NAME)
 			emit_name(s);
-		else
+		else if (r != ST_PASS_TRUNC)
 			emit(s, r, 0);
 		if (m)
 			bpf_map_update_elem(&pend, &k, s, BPF_ANY);
 		if (hold && r == ST_PASS_TRUNC && hold_start(skb, &k, v6, seq)) {
+			emit_f(s, r, 0, EV_HELD);
 			bump(ST_DROP_HOLD);
 			return 0;
 		}
+		if (r == ST_PASS_TRUNC)
+			emit(s, r, 0);
 		return done(r);
 	}
 	if (r == ST_PASS_TRUNC) {
