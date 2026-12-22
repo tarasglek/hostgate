@@ -85,6 +85,54 @@ b = snap(); r = subprocess.run(['curl', '-s', '-k', '-m', '8', '--http3-only', '
 check('denied name over QUIC wakes Caddy, hostgate sees nothing', r.returncode == 0 and a['n'] == b['n'] + 1 and not {k for k in sdelta(b['st'], a['st']) if k != 'pass_other'}, (r.returncode, fmtd(sdelta(b['st'], a['st']))))
 exit_idle('after denied h3')
 
+# ---------- mode 4: a split name is judged before a child exists ----------
+# intent: the limit above is the mode-2 behaviour (kept as the control below). In mode 4 the first segment without a name is held (dropped) at the
+# listener, the second decides: denied -> no child, no accept, Caddy is not started and the client never gets a byte, not even after its retransmits;
+# allowed -> served, Caddy started once. Real kernel clients, ONE write each (real Chrome 159 PQ hello with the name in segment 2 / a request with the Host
+# after 1500 bytes of User-Agent), segmented by the stack at MTU 1492 with GSO off, back to back.
+FIXN = 'allowed0001.example.test'; BADF = 'denied00001.example.test'
+LATE = bytes.fromhex(open('/tests/fixtures/chrome159-tls-late.hex').read().strip())
+check('fixture: real Chrome hello with the name at byte 1800 (segment 2)', LATE.find(FIXN.encode()) == 1800 and len(LATE) == 1838)
+def set_mode(m): Map.get('tcfg').idx_update(0, m)
+def split_payload(kind, name):
+    if kind == 'tls': return LATE.replace(FIXN.encode(), name.encode())
+    return b'GET / HTTP/1.1\r\nUser-Agent: ' + b'x' * 1500 + b'\r\nHost: ' + name.encode() + b'\r\n\r\n'
+def rst_close(s): s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); s.close()
+wr(HOSTS, OKN + '\n' + FIXN + '\n'); out = sh('hostgate-load-list %s %s 2>&1' % (PIN, HOSTS)); check('list: ok.test and the fixture name', enforce() == 1, out)
+sh('ip link set lo mtu 1492'); lo_gso(0)
+
+def split_denied(kind, m):
+    set_mode(m); b = snap(); s = csock(PORT[kind], 4, 3); s.sendall(split_payload(kind, BADF))
+    if m == 4: d = wait_stat(b['st'], 'drop_flow', 2, 4.0)   # segment 1 held, segment 2 denied; then the RTO retransmits (0.2 s, 0.4 s) are dropped too
+    else: d = wait_stat(b['st'], 'drop_name') if wait_starts(b['n'] + 1) else None
+    r, _, _ = select.select([s], [], [], 0); a = snap(); sd = sdelta(b['st'], a['st']); lab = 'mode %d denied split %s' % (m, kind); info(lab, b, a)
+    check(lab + ': client gets no byte', d is not None and not r, (d, r))
+    if m == 4:
+        check(lab + ': segment 1 held, name denied, retransmits dropped; Caddy not started', sd.get('drop_hold') == 1 and sd.get('drop_name') == 1 and sd.get('drop_flow', 0) >= 2 and not sd.get('pass_trunc')
+              and a['n'] == b['n'] and a['active'] == 'inactive', (fmtd(sd), a['n'], a['active']))
+    else:
+        check(lab + ': the same client wakes Caddy once (segment 1 passes the listener, only the child drops the rest)', sd.get('pass_trunc') == 1 and sd.get('drop_name') == 1 and not sd.get('drop_hold')
+              and a['n'] == b['n'] + 1, (fmtd(sd), b['n'], a['n']))
+    rst_close(s)
+    if m != 4: exit_idle('after ' + lab)
+
+def split_allowed(kind, m, reps):
+    lat = []
+    for i in range(reps):
+        set_mode(m); b = snap(); s = csock(PORT[kind], 4, 6); t0 = time.perf_counter(); s.sendall(split_payload(kind, FIXN))
+        r, _, _ = select.select([s], [], [], 6); dt = time.perf_counter() - t0; got = s.recv(64) if r else b''; a = snap(); sd = sdelta(b['st'], a['st']); lab = 'mode %d allowed split %s' % (m, kind); lat.append(dt)
+        info(lab, b, a, '%.0f ms' % (dt * 1e3))
+        check(lab + ': served (%s), Caddy started once' % ('ServerHello' if kind == 'tls' else '200'), got.startswith(b'\x16\x03\x03' if kind == 'tls' else b'HTTP/1.1 200') and a['n'] == b['n'] + 1, (got[:12], b['n'], a['n']))
+        check(lab + ': counters', sd.get('pass_ok2') == 1 and sd.get('drop_hold', 0) == (1 if m == 4 else 0) and not any(k.startswith('drop_') and k not in ('drop_hold', 'drop_empty') for k in sd), fmtd(sd))   # drop_empty: the handshake ACK, as in every cold start
+        rst_close(s); exit_idle('after ' + lab)
+    say('cold latency, %s mode %d: %s ms (client sendall to first byte, includes the Caddy start)' % (kind, m, ' '.join('%.0f' % (x * 1e3) for x in lat)))
+
+for m in (2, 4):
+    for kind in ('tls', 'http'): split_denied(kind, m)
+for m in (2, 4):
+    split_allowed('tls', m, 3); split_allowed('http', m, 1)
+set_mode(2); sh('ip link set lo mtu 65536'); lo_gso(1); wr(HOSTS, OKN + '\n'); sh('hostgate-load-list %s %s 2>&1' % (PIN, HOSTS))
+
 # intent: the filter outlives Caddy and every unit operation that keeps the socket unit: restart of the service, daemon-reload, daemon-reexec;
 # a socket restart (Caddy stopped) makes a new cgroup and the ExecStartPre= attaches to it again.
 def still(label, warm=False):
