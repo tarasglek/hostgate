@@ -1,6 +1,6 @@
 // hostgate-attach.c - static loader: load hostgate.bpf.o, pin prog+maps under /sys/fs/bpf/hostgate, attach (or in-place update) cgroup link.
-// usage: hostgate-attach [-o obj] [-c cgroup_dir] [-p pindir] [-e 0|1] [-m 0|1|2|3] [-l MASK] [-A] [-v]
-// -e enforce (default 1), -m mode tcfg[0] (default 1 = shadow), -l log mask tcfg[1] (default "trunc" = 0x5df08100; all|trunc|none|number|NAME|f:NAME|n:drop_name,
+// usage: hostgate-attach [-o obj] [-c cgroup_dir] [-p pindir] [-e 0|1] [-m 0|1|2|3|4] [-l MASK] [-A] [-v]
+// -e enforce (default 1), -m mode tcfg[0] (default 1 = shadow; 4 = hold, see README), -l log mask tcfg[1] (default "trunc" = 0x5df08100; all|trunc|none|number|NAME|f:NAME|n:drop_name,
 // see hostgate-ctl). Always writes what it is given or the default: it resets enforce, mode and mask on every run.
 // A pinned map whose type/key/value/max_entries differs from the object makes it fail before touching anything: rm that pin once.
 // -A: load and pin only, no cgroup link (systemd attaches via BPFProgram=ingress:<pindir>/prog)
@@ -34,7 +34,7 @@ int main(int argc, char **argv)
 		case 'p': pin = optarg; break;
 		case 'e': enforce = atoi(optarg); break;
 		case 'm':
-			if (optarg[0] < '0' || optarg[0] > '3' || optarg[1]) { fprintf(stderr, "hostgate-attach: -m must be 0, 1, 2 or 3\n"); return 2; }
+			if (optarg[0] < '0' || optarg[0] > '4' || optarg[1]) { fprintf(stderr, "hostgate-attach: -m must be 0, 1, 2, 3 or 4\n"); return 2; }
 			mode = (__u32)(optarg[0] - '0');
 			break;
 		case 'l':
@@ -54,7 +54,7 @@ int main(int argc, char **argv)
 	char path[256];
 	bpf_object__for_each_map(m, o) {
 		const char *n = bpf_map__name(m);
-		if (!strcmp(n, "names") || !strcmp(n, "stats") || !strcmp(n, "cfg") || !strcmp(n, "scratch") || !strcmp(n, "tcfg") || !strcmp(n, "events") || !strcmp(n, "pend") || !strcmp(n, "flow")) {
+		if (!strcmp(n, "names") || !strcmp(n, "stats") || !strcmp(n, "cfg") || !strcmp(n, "scratch") || !strcmp(n, "tcfg") || !strcmp(n, "events") || !strcmp(n, "pend") || !strcmp(n, "flow") || !strcmp(n, "held")) {
 			snprintf(path, sizeof path, "%s/%s", pin, n);
 			bpf_map__set_pin_path(m, path);   /* libbpf reuses an existing pin */
 		}

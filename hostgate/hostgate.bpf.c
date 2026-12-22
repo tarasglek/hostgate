@@ -24,7 +24,9 @@
 enum {
 	ST_PASS_OTHER, ST_PASS_SYN, ST_DROP_EMPTY, ST_PASS_OK, ST_DROP_NAME, ST_DROP_NOSNI,
 	ST_DROP_NOTLS, ST_DROP_NOTHTTP, ST_PASS_TRUNC, ST_PASS_NOHOST,
-	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_PASS_OOO, ST_MAX
+	ST_PASS_OK2, ST_DROP_OOO, ST_DROP_TRUNC, ST_DROP_FLOW, ST_PASS_OOO,
+	ST_DROP_HOLD,	/* counter only (a held first segment): never a verdict, never logged (log bit 15 is LOG_NAME) */
+	ST_MAX
 };
 
 /* event header; also the reassembly state of a pending flow. An event is this header followed by h.len bytes of buf.
@@ -40,6 +42,13 @@ struct hdr {
 #define EV_NAME 1
 #define LOG_NAME (1u << 15)	/* tcfg[1] bit: name-only event for a stage-0 drop_name (the full one, bit ST_DROP_NAME, wins) */
 struct fkey { __u8 saddr[16]; __u16 sport, dport; };
+/* mode 4 (hold): a flow whose first segment had no name yet. HELD = that segment is stored in `pend` and was dropped (no child exists), DENY = judged and
+ * denied, PASS = judged and allowed (or let through). base = seq of the first held byte: an entry whose base is 64 KiB or more away from a segment belongs to
+ * an older connection on the same tuple. A timer deletes the entry HELD_NS after insertion (a request sock lives ~63 s with the default tcp_synack_retries). */
+enum { H_HELD = 1, H_DENY, H_PASS };
+struct held_val { struct bpf_timer t; __u32 base, st; };
+#define HELD_NS (70ULL * 1000000000ULL)
+#define CLOCK_MONOTONIC 1
 
 struct scratch {
 	struct hdr h;
@@ -79,7 +88,8 @@ struct {
 } scratch SEC(".maps");
 
 /* tcfg[0]: 0 = truncated first segments pass unjudged (old behaviour), 1 = shadow: judge follow-up segments, count and log, drop nothing,
- * 2 = drop on a name verdict, fail open at the limits, 3 = also drop at the limits. tcfg[1]: bit mask of verdicts to log to `events`:
+ * 2 = drop on a name verdict, fail open at the limits, 3 = also drop at the limits, 4 = mode 2, and a first segment without a name is held:
+ * stored and dropped at the listener when a request sock exists, so no child (no accept, no wake-up) exists until the name is judged. tcfg[1]: bit mask of verdicts to log to `events`:
  * bits 0-15 = stage 0 (listener) verdicts, bits 16-31 = stage 1 (follow-up) verdicts, bit r + 16 * stage. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -94,6 +104,14 @@ struct {
 	__type(key, struct fkey);
 	__type(value, struct scratch);
 } pend SEC(".maps");
+
+/* NOT an LRU: a flood that fills it degrades new flows to mode 2, it can never evict a held flow (which would hang the client) */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct fkey);
+	__type(value, struct held_val);
+} held SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
@@ -371,6 +389,62 @@ static __always_inline void emit_name(struct scratch *s)
 	bpf_ringbuf_submit(e, 0);
 }
 
+static int held_expire(void *map, struct fkey *key, struct held_val *v)
+{
+	bpf_map_delete_elem(map, key);
+	return 0;
+}
+
+/* a request sock for this flow exists (a SYN cookie leaves none: a passed segment 2 would fail the cookie check and get a RST) */
+static __always_inline int reqsk(struct __sk_buff *skb, const struct fkey *k, int v6)
+{
+	struct bpf_sock_tuple t = {};
+	struct bpf_sock *r;
+	int ok;
+
+	if (!v6) {
+		if (bpf_skb_load_bytes(skb, 16, &t.ipv4.daddr, 4))	/* IPv4 header: daddr at 16 */
+			return 0;
+		__builtin_memcpy(&t.ipv4.saddr, k->saddr, 4);
+		t.ipv4.sport = k->sport;
+		t.ipv4.dport = k->dport;
+		r = bpf_skc_lookup_tcp(skb, &t, sizeof t.ipv4, BPF_F_CURRENT_NETNS, 0);
+	} else {
+		if (bpf_skb_load_bytes(skb, 24, t.ipv6.daddr, 16))	/* IPv6 header: daddr at 24 */
+			return 0;
+		__builtin_memcpy(t.ipv6.saddr, k->saddr, 16);
+		t.ipv6.sport = k->sport;
+		t.ipv6.dport = k->dport;
+		r = bpf_skc_lookup_tcp(skb, &t, sizeof t.ipv6, BPF_F_CURRENT_NETNS, 0);
+	}
+	if (!r)
+		return 0;
+	ok = r->state == BPF_TCP_NEW_SYN_RECV;
+	bpf_sk_release(r);
+	return ok;
+}
+
+/* start holding a flow: only with a request sock; any failure (table full, timer) leaves the flow to mode 2. `pend` must already hold the bytes. */
+static __always_inline int hold_start(struct __sk_buff *skb, struct fkey *k, int v6, __u32 base)
+{
+	struct held_val nv = {}, *hv;
+
+	if (!reqsk(skb, k, v6))
+		return 0;
+	nv.base = base;
+	nv.st = H_HELD;
+	if (bpf_map_update_elem(&held, k, &nv, BPF_NOEXIST))
+		return 0;
+	hv = bpf_map_lookup_elem(&held, k);
+	if (!hv)
+		return 0;
+	if (bpf_timer_init(&hv->t, &held, CLOCK_MONOTONIC) || bpf_timer_set_callback(&hv->t, held_expire) || bpf_timer_start(&hv->t, HELD_NS, 0)) {
+		bpf_map_delete_elem(&held, k);
+		return 0;
+	}
+	return 1;
+}
+
 SEC("cgroup_skb/ingress")
 int hostgate(struct __sk_buff *skb)
 {
@@ -380,7 +454,8 @@ int hostgate(struct __sk_buff *skb)
 	struct scratch *s;
 	struct fkey k = {};
 	__u64 n64;
-	__u32 hl, thl, poff, plen, n, port, z = 0, r, listen, mode = 0, seq, *fl, one = 1, two = 2, gap = 0;
+	__u32 hl, thl, poff, plen, n, port, z = 0, r, listen, mode = 0, seq, *fl = NULL, one = 1, two = 2, gap = 0, hold = 0, v6 = 0;
+	struct held_val *hv = NULL;
 
 	if (!sk)
 		goto other;
@@ -419,6 +494,7 @@ int hostgate(struct __sk_buff *skb)
 				goto other;
 			hl = 40;
 			__builtin_memcpy(k.saddr, &ip6->saddr, 16);
+			v6 = 1;
 		} else
 			goto other;
 	}
@@ -442,7 +518,21 @@ int hostgate(struct __sk_buff *skb)
 	if (plen < 1)
 		goto other;
 
-	if (listen) {
+	if (listen && tget(0) == 4 && enforcing()) {	/* mode 4: a flow with a held entry is judged here, not passed as a new first segment */
+		hold = 1;
+		hv = bpf_map_lookup_elem(&held, &k);
+		if (hv && seq - hv->base >= 65536) {	/* an older connection on the same tuple (or bytes before the held ones) */
+			bpf_map_delete_elem(&held, &k);
+			hv = NULL;
+		}
+		if (hv) {
+			mode = 4;
+			if (hv->st == H_PASS)
+				goto other;
+		}
+	}
+
+	if (listen && !hv) {
 		n = plen > WIN ? WIN : plen;
 		s = bpf_map_lookup_elem(&scratch, &z);
 		if (!s)
@@ -465,7 +555,7 @@ int hostgate(struct __sk_buff *skb)
 	} else {
 		__u32 skip, take, len;
 
-		if (fl) {	/* *fl == 2: judged, denied. The event has no bytes (segs 0, len 0); plen = this segment's payload */
+		if (fl || (hv && hv->st == H_DENY)) {	/* *fl == 2: judged, denied. The event has no bytes (segs 0, len 0); plen = this segment's payload */
 			s = bpf_map_lookup_elem(&scratch, &z);
 			if (s) {
 				__builtin_memcpy(s->h.saddr, k.saddr, 16);
@@ -481,6 +571,10 @@ int hostgate(struct __sk_buff *skb)
 		}
 		s = bpf_map_lookup_elem(&pend, &k);
 		if (!s) {	/* first data segment was judged on the listener */
+			if (hv) {	/* held, but the bytes were evicted: let it through unjudged, like mode 2 does */
+				hv->st = H_PASS;
+				return done(ST_PASS_TRUNC);
+			}
 			bpf_sk_storage_get(&flow, sk, &one, BPF_SK_STORAGE_GET_F_CREATE);
 			goto other;
 		}
@@ -505,8 +599,11 @@ int hostgate(struct __sk_buff *skb)
 			}
 			return 1;
 		}
-		if (skip >= plen)
+		if (skip >= plen) {
+			if (hv)
+				hv->st = H_PASS;	/* the first retransmit of a held flow passes (the client may be waiting for an ACK of it); pend stays: the child judges the rest */
 			goto other;			/* duplicate of bytes already seen */
+		}
 		len = s->h.len;
 		take = plen - skip;
 		if (len >= WIN)
@@ -551,11 +648,11 @@ int hostgate(struct __sk_buff *skb)
 #else
 	r = (port == 443) ? tls(s, n) : http(s, n);
 #endif
-	if (listen) {
+	if (listen && !hv) {
 		__u32 m = r == ST_PASS_TRUNC ? tget(0) : 0;
 		if (m && plen >= WIN) {
 			/* the window is already full (one GRO-merged skb): no follow-up segment will come to decide, so apply the limit now, no pending entry */
-			r = m >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+			r = m == 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
 			emit(s, r, 1);
 			return done(r);
 		}
@@ -565,16 +662,24 @@ int hostgate(struct __sk_buff *skb)
 			emit(s, r, 0);
 		if (m)
 			bpf_map_update_elem(&pend, &k, s, BPF_ANY);
+		if (hold && r == ST_PASS_TRUNC && hold_start(skb, &k, v6, seq)) {
+			bump(ST_DROP_HOLD);
+			return 0;
+		}
 		return done(r);
 	}
 	if (r == ST_PASS_TRUNC) {
 		if (s->h.len < WIN && s->h.segs < MAXSEG) {
+			if (hv) {	/* held and still no name: this segment is dropped too */
+				bump(ST_DROP_HOLD);
+				return 0;
+			}
 			if (!gap)
 				return done(ST_PASS_TRUNC);	/* still no name: this segment passes, the flow stays pending */
 			r = ST_PASS_OOO;	/* still no name, and the rest is out of reach: unjudged */
 		} else {
 limit:
-			r = mode >= 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
+			r = mode == 3 ? ST_DROP_TRUNC : ST_PASS_TRUNC;
 		}
 	} else if (r == ST_PASS_OK)
 		r = ST_PASS_OK2;
@@ -582,7 +687,10 @@ limit:
 	bpf_map_delete_elem(&pend, &k);
 	{
 		int drop = r != ST_PASS_OK2 && r != ST_PASS_TRUNC && r != ST_PASS_NOHOST && r != ST_PASS_OOO && mode >= 2 && enforcing();
-		bpf_sk_storage_get(&flow, sk, drop ? &two : &one, BPF_SK_STORAGE_GET_F_CREATE);
+		if (hv)
+			hv->st = drop ? H_DENY : H_PASS;
+		else
+			bpf_sk_storage_get(&flow, sk, drop ? &two : &one, BPF_SK_STORAGE_GET_F_CREATE);
 		if (!drop) {
 			bump(r);
 			return 1;

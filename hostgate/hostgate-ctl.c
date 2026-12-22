@@ -2,8 +2,9 @@
  *
  * usage: hostgate-ctl <pindir> stat          print each counter summed over CPUs, then enforce, mode, log (mask in hex)
  *        hostgate-ctl <pindir> enforce 0|1   set cfg[0].enforce (0 = count and pass)
- *        hostgate-ctl <pindir> mode 0|1|2|3  set tcfg[0]: 0 log only, 1 shadow (judge follow-up segments, drop nothing),
- *                                            2 drop on a name verdict, 3 also drop at the limits
+ *        hostgate-ctl <pindir> mode 0|1|2|3|4 set tcfg[0]: 0 log only, 1 shadow (judge follow-up segments, drop nothing),
+ *                                            2 drop on a name verdict, 3 also drop at the limits,
+ *                                            4 mode 2, and hold a first segment without a name (no child until it is judged)
  *        hostgate-ctl <pindir> log MASK      set tcfg[1], the verdicts written to the event ring buffer. MASK is
  *                                            all | trunc | none | a number (0x.. ok) | verdict names joined by ',' or '|';
  *                                            NAME = stage 0 (listener), f:NAME = stage 1 (follow-up); bits 0-15 / 16-31
@@ -81,7 +82,7 @@ int main(int argc, char **argv)
 		if (fd < 0) return die("open", path);
 		if (ncpu <= 0) return die("read", "/sys/devices/system/cpu/possible");
 		uint64_t *v = calloc((size_t)ncpu, sizeof *v);
-		for (uint32_t i = 0; i < NST; i++) {
+		for (uint32_t i = 0; i < NST_STAT; i++) {
 			if (map_op(BPF_MAP_LOOKUP_ELEM, fd, &i, v)) return die("lookup", path);
 			uint64_t sum = 0;
 			for (int c = 0; c < ncpu; c++) sum += v[c];
@@ -100,7 +101,7 @@ int main(int argc, char **argv)
 		putchar('\n');
 		return 0;
 	}
-	if (argc == 4 && !strcmp(argv[2], "mode") && argv[3][0] >= '0' && argv[3][0] <= '3' && !argv[3][1]) {
+	if (argc == 4 && !strcmp(argv[2], "mode") && argv[3][0] >= '0' && argv[3][0] <= '4' && !argv[3][1]) {
 		uint32_t m = (uint32_t)(argv[3][0] - '0');
 		if (tcfg_op(argv[1], BPF_MAP_UPDATE_ELEM, 0, &m)) return 1;
 		printf("mode %u\n", m);
@@ -122,6 +123,6 @@ int main(int argc, char **argv)
 		printf("enforce %u\n", e);
 		return 0;
 	}
-	fprintf(stderr, "usage: hostgate-ctl <pindir> stat | enforce 0|1 | mode 0|1|2|3 | log all|trunc|none|MASK|verdict,verdict,..\n");
+	fprintf(stderr, "usage: hostgate-ctl <pindir> stat | enforce 0|1 | mode 0|1|2|3|4 | log all|trunc|none|MASK|verdict,verdict,..\n");
 	return 2;
 }

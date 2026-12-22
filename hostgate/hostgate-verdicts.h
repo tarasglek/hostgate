@@ -6,12 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Order must match the ST_* enum in hostgate.bpf.c. */
+/* Order must match the ST_* enum in hostgate.bpf.c. The last one, drop_hold, is a counter only: `stat` prints all NST_STAT, the log mask knows NST. */
 static const char *const names[] = {
 	"pass_other", "pass_syn", "drop_empty", "pass_ok", "drop_name", "drop_nosni",
 	"drop_notls", "drop_nothttp", "pass_trunc", "pass_nohost", "pass_ok2", "drop_ooo", "drop_trunc", "drop_flow", "pass_ooo",
+	"drop_hold",
 };
-#define NST (sizeof names / sizeof *names)
+#define NST_STAT (sizeof names / sizeof *names)
+#define NST (NST_STAT - 1)
 /* The log mask tcfg[1] has two halves: bits 0-15 = stage 0 (listener, first segment) verdicts, bits 16-31 = stage 1 (follow-up segments).
  * emit() tests bit (verdict + 16*stage). Stage-0 drop_name & co. are ~95k events/day on a busy host: never in the default.
  * Bit 15 (LOG_NAME, "n:drop_name") = a name-only event for a stage-0 drop_name: header + the parsed name, no bytes. If the full stage-0
