@@ -49,11 +49,11 @@ rb-allowlist \
 ## Tools
 
 - `hostgate-attach`: load `hostgate.bpf.o`, pin prog and maps, attach to a cgroup
-  (`-A` pins only, `-e 0|1` enforce, `-m 0|1|2|3` mode, `-l MASK` log mask). It always writes
+  (`-A` pins only, `-e 0|1` enforce, `-m 0|1|2|3|4` mode, `-l MASK` log mask). It always writes
   enforce, mode and mask (defaults `-e 1 -m 1 -l trunc`); it refuses a pinned map of another
   shape (see Upgrade).
 - `hostgate-load-list PINDIR FILE`: sync the map from the list, then `enforce=1`. It does not touch mode or mask.
-- `hostgate-ctl PINDIR stat | enforce 0|1 | mode 0|1|2|3 | log MASK`: counters, kill switch
+- `hostgate-ctl PINDIR stat | enforce 0|1 | mode 0|1|2|3|4 | log MASK`: counters, kill switch
   (`enforce 0` = pass all), split-segment mode, event mask. `stat` ends with `enforce`, `mode`, `log 0x.. names` (stage-1 names with `f:`).
   MASK is `all`, `trunc`, `none`, a number, or verdict names joined by `,`; `NAME` = stage 0 (listener), `f:NAME` = stage 1 (follow-up),
   `n:drop_name` = name-only stage-0 `drop_name` (bit 15).
@@ -69,7 +69,7 @@ A first segment that ends before the SNI / Host (a Chrome post-quantum hello is 
 a request split across segments) cannot be judged on the listener and passes (`pass_trunc`). With
 `mode >= 1` the program keeps the bytes of such a flow (LRU map, 256 flows, up to 4096 bytes or 4
 segments) and judges the joined bytes on the accepted socket; the verdict is stored in the socket.
-Caddy has already accepted the connection, so a denied flow is held by Caddy until its own timeout.
+In modes 0-3 Caddy has already accepted the connection, so a denied flow is held by Caddy until its own timeout; mode 4 avoids that (see "Hold").
 
 | mode | split first segment |
 |---|---|
@@ -77,6 +77,7 @@ Caddy has already accepted the connection, so a denied flow is held by Caddy unt
 | 1 | shadow: judged, counted (`drop_name`, `pass_ok2`, ...) and logged, nothing dropped |
 | 2 | dropped from the segment that completes a denied name (`drop_flow` for the rest), fail open at the limits |
 | 3 | also dropped at the limits (`drop_trunc`: 4096 bytes or 4 segments without a name) |
+| 4 | mode 2, and segments without a name are held at the listener: a denied split name is never accepted |
 
 A first skb that already fills the 4096-byte window without a name (a GRO-merged request) gets the limit at once on the listener: `drop_trunc` in mode 3, else `pass_trunc`, logged at stage 1 with `segs` 1, no pending entry.
 
@@ -90,6 +91,41 @@ pass_ok2 drop_ooo drop_trunc drop_flow pass_ooo`. A set bit writes one event to 
 ring buffer for every such verdict, `drop_ooo` and `drop_flow` included. In shadow mode a `drop_*` event at stage 1 is a would-drop.
 A `drop_ooo` event shows the pending state (`segs`, `len` before the out-of-order segment); a `drop_flow` event has no
 bytes (`segs` 0, `len` 0) and `plen` = that segment's payload.
+
+### Hold (mode 4, opt-in)
+
+A segment without a name is stored and **dropped** at the listener (`drop_hold`, counter only), so the kernel creates no socket. The next
+segment also arrives at the listener, is joined and judged:
+
+- Denied: dropped (`drop_name`), and so is every retransmit (`drop_flow`). The server never accepts, the client gets no byte.
+- Allowed: the deciding segment passes (`pass_ok2`), the kernel creates the socket and SACKs it, and the client resends what was held.
+
+Cost: only allowed clients whose name is **not in segment 1** pay. Median ms from send to first reply byte (Linux client, netem, kernel 7.3):
+
+| client | RTT 0: mode 2 / 4 | RTT 20: mode 2 / 4 | RTT 80: mode 2 / 4 |
+|---|---|---|---|
+| Chrome 159 hello, name in segment 2 | 0.4 / 4.7 | 20.6 / 49.6 | 81.0 / 184.9 |
+| Chrome 159 hello, name in segment 1 | 0.4 / 0.4 | 20.6 / 20.6 | 81.0 / 81.0 |
+| 5.4 kB request, `Host` beyond the window | 0.2 / 3.7 | 20.4 / 69.6 | 80.6 / 264.8 |
+| waits for the ACK of segment 1 before sending more | - | 40.8 / 267.5 | - |
+| name in segment 2, SACK off | - | 20.7 / 243.4 | - |
+
+That is 1.25 RTT + 2-4 ms per new connection with SACK, about 225 ms without SACK or for a client that waits. Chrome shuffles its
+extensions, so the name is in segment 1 for some connections and segment 2 for others. A hello that GRO merges into one skb pays nothing.
+
+It fails open to mode 2, never to a hang:
+
+- The **first** retransmit of an undecided segment passes and the socket is judged as in mode 2. One, because it already proves the client is
+  waiting; a second would only double the client's timeout. A denied flow is marked when it is judged, so its retransmits do not get this pass.
+- No request sock (SYN cookies, or it expired): not held. The kernel would answer a lone segment 2 with a RST.
+- `held` table (4096 flows, 70 s each, not an LRU) full: new flows are not held. About 60 half-sent hellos per second keep it full.
+- Bytes evicted from `pend` (256 flows), or 4096 bytes / 4 segments without a name: passes unjudged, as in mode 2.
+
+Limits: a client that sends half a hello and retransmits it, or whose segment 2 is lost, still reaches Caddy (then judged as in mode 2); mode 4
+stops ordinary split hellos, not someone who aims at it. A complete first segment that the parser cannot decide (over 64 extensions before the
+name, hello continued in another TLS record) waits for one retransmit. A new connection on the same address and port within 70 s is taken for the old one if
+its sequence number lands within 64 KiB of it (1 in 65536). `enforce 0` holds nothing. The `pass_trunc` event is still logged for a held segment.
+There is no separate shadow mode: in mode 1, stage-1 `drop_name` events are the flows mode 4 would stop, and `pass_ok2` events are the allowed clients that would pay.
 
 Holes: mode 2 drops a segment that arrives after a hole (`drop_ooo`) and judges the in-order resend. Shadow (mode 1, or
 `enforce 0`) counts and logs the same `drop_ooo` as a would-drop and keeps the flow pending, so up to the first drop it
@@ -133,7 +169,22 @@ is always a stage-0 `drop_name` with its name.
    and logged; the next list change or restart sets enforce 1 again). Or `mode 1` to stop dropping split first segments only.
 3. Fix the app dir / sites dir so `rb-allowlist` publishes the name, then check `hostgate-ctl /sys/fs/bpf/hostgate stat` (enforce 1).
 
-Upgrade: `stats`, `scratch` and `pend` changed size (`pass_ooo`; earlier the pending-flow, socket and event maps were new). On the first
+Upgrade to mode 4 on a live host: only `stats` changed size (one more counter), so only its pin must go; `held` is new. No restart, no
+unfiltered moment: the attach replaces the program in the existing link, and `names` survives (tested in a VM from the previous build).
+
+```sh
+H=/usr/local/lib/hostgate; P=/sys/fs/bpf/hostgate
+cp -a $H $H.old                                 # then install the new hostgate-* and hostgate.bpf.o in $H
+rm $P/stats                                     # counters restart at 0
+$H/hostgate-attach -o $H/hostgate.bpf.o -p $P -e 1 -m 2 -l trunc   # uses the pinned link; same behaviour as before
+$H/hostgate-ctl $P mode 4                       # opt in; watch drop_hold, drop_name, pass_ok2 in `stat`
+```
+
+The mode is lost at the next start of the unit that attaches: change `-m 2` to `-m 4` there to keep it.
+Rollback: `hostgate-ctl $P mode 2`. To the old build: `rm $P/stats $P/held; $H.old/hostgate-attach -o $H.old/hostgate.bpf.o -p $P -e 1 -m 2 -l trunc`
+(always with `-m`: an older program treats mode 4 as mode 3).
+
+Upgrade from a build without `pass_ooo`: `stats`, `scratch` and `pend` changed size (earlier the pending-flow, socket and event maps were new). On the first
 run with this object `hostgate-attach` fails naming each incompatible pin. Remove them once and restart
 (counters reset; `names` and `cfg` are compatible, so the allowlist survives):
 `rm /sys/fs/bpf/hostgate/stats /sys/fs/bpf/hostgate/scratch /sys/fs/bpf/hostgate/pend`, then `systemctl restart reverse-bin hostgate-log`.
@@ -156,8 +207,8 @@ the accept queue). The program survives Caddy's idle exit, `systemctl restart` o
 makes a new cgroup and the unit attaches again (the link pin is removed first: a link to a gone cgroup cannot be updated).
 `systemctl restart reverse-bin.socket` also restarts Caddy (`Requires=`).
 
-Limits: a denied hello whose first segment ends before the name (split) passes the listener and starts Caddy; the held connection keeps
-it up until Caddy gives up on the handshake (about 60 s). A request without `Host` (HTTP/1.0) passes (`pass_nohost`). UDP 443 is not
+Limits: in modes 0-3 a denied hello whose first segment ends before the name (split) passes the listener and starts Caddy; the held connection keeps
+it up until Caddy gives up on the handshake (about 60 s). Mode 4 (`-m 4` in `reverse-bin.socket`) stops that, at a cost for allowed clients: see "Hold". A request without `Host` (HTTP/1.0) passes (`pass_nohost`). UDP 443 is not
 filtered: a denied name over HTTP/3 starts Caddy. Until the first list is loaded `enforce` is 0 and nothing is dropped.
 
 ## Build and test
@@ -167,8 +218,8 @@ filtered: a denied name over HTTP/3 starts Caddy. Until the first list is loaded
 - Daemon integration test: `test/integration.sh bin/rb-allowlist`
 - Kernel tools: `make -C hostgate` (clang, libbpf static)
 - Kernel tests run as root in a KVM VM with the host kernel:
-  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|fsm|fsm-mutants`
-  (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first)
+  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|hold|holdlat|fsm|fsm-mutants`
+  (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first; `holdlat`: latency table of "Hold"; the model does not cover mode 4)
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
 - Socket activation (docker, bsdtar, a static Caddy with idle_exit; real systemd 257 as PID 1, Debian 13 rootfs from `hostgate/vm/sockact.Dockerfile`):
   `CADDY_BIN=caddy hostgate/vm/sockact-run.sh` (log: `hostgate/logs/sockact.log`).
