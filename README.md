@@ -141,6 +141,25 @@ Name-only events (0x5df08100) change no map: swap `hostgate.bpf.o`, `hostgate-at
 (`systemctl restart reverse-bin hostgate-log`); no pin removal. An old `hostgate-log` prints them with `len` 0 and an empty `hex`.
 `tcfg` keeps its definition, but the meaning of `tcfg[1]` changed (two halves); `hostgate-attach` always rewrites it, so no pin removal is needed.
 
+## Socket-activated Caddy ([caddy-idle-exit](https://github.com/tarasglek/caddy-idle-exit))
+
+With socket activation systemd, not Caddy, creates the listeners, and it creates them in the **`.socket` unit's cgroup**; accepted
+connections inherit it. So attach there, not to the service (a program on the service cgroup sees nothing and names are unfiltered).
+`deploy/systemd/socket-activation/` has the units: `reverse-bin.socket` (`ListenStream=80`, `443`, `ListenDatagram=443`, the attach as
+`ExecStartPre=`, so it runs before the listeners exist: no unfiltered window), `reverse-bin.service` (Caddy, no `hostgate.conf` drop-in:
+that re-attaches at every wake-up, removes the shared link pin and unfilters the socket) and copies of `rb-allowlist.service` and
+`hostgate-log.service` that wait for the socket instead of `Wants=reverse-bin.service` (which would start Caddy at boot).
+
+What it does (VM test, systemd 257, kernel 7.3, mode 2): a denied SNI or Host, junk bytes, a hello without SNI and a bare handshake do not
+start Caddy, cold or warm; `DeferAcceptSec=` is not needed (the final ACK has no data, `drop_empty` drops it, the connection never reaches
+the accept queue). The program survives Caddy's idle exit, `systemctl restart` of the service, `daemon-reload`/`daemon-reexec`; a socket restart
+makes a new cgroup and the unit attaches again (the link pin is removed first: a link to a gone cgroup cannot be updated).
+`systemctl restart reverse-bin.socket` also restarts Caddy (`Requires=`).
+
+Limits: a denied hello whose first segment ends before the name (split) passes the listener and starts Caddy; the held connection keeps
+it up until Caddy gives up on the handshake (about 60 s). A request without `Host` (HTTP/1.0) passes (`pass_nohost`). UDP 443 is not
+filtered: a denied name over HTTP/3 starts Caddy. Until the first list is loaded `enforce` is 0 and nothing is dropped.
+
 ## Build and test
 
 - Daemon + unit tests (static, OCaml 4.14, inotify 2.6, bos 0.3.0 on alpine):
@@ -151,6 +170,8 @@ Name-only events (0x5df08100) change no map: swap `hostgate.bpf.o`, `hostgate-at
   `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|fsm|fsm-mutants`
   (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first)
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
+- Socket activation (docker, bsdtar, a static Caddy with idle_exit; real systemd 257 as PID 1, Debian 13 rootfs from `hostgate/vm/sockact.Dockerfile`):
+  `CADDY_BIN=caddy hostgate/vm/sockact-run.sh` (log: `hostgate/logs/sockact.log`).
 - Split-first-segment report (root): `hostgate/tools/trunc-report.py ACCESS_LOG [--since ...]`.
 - Dropped names: `hostgate/tools/dropped-names.py [--allow FILE]... [--caddy-sites FILE]... < hostgate-log JSON`
   (test: `python3 -I hostgate/tests/dropped_names_test.py`, host, no VM).
@@ -160,8 +181,7 @@ Name-only events (0x5df08100) change no map: swap `hostgate.bpf.o`, `hostgate-at
 ## See also
 
 [caddy-idle-exit](https://github.com/tarasglek/caddy-idle-exit): Caddy exits when idle and systemd socket activation starts it again.
-hostgate keeps junk names from waking it. Untested together: with socket activation systemd creates the sockets,
-so check that the program is attached where they live before relying on it.
+hostgate keeps junk names from waking it; see "Socket-activated Caddy" above for where to attach.
 
 ## License
 
