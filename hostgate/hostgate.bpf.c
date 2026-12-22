@@ -113,6 +113,16 @@ struct {
 	__type(value, struct held_val);
 } held SEC(".maps");
 
+/* mode 4: sources that asked for a denied name -> expiry time (ns). While listed, a retransmitted held segment is not let through. LRU: a flood of
+ * sources only makes it forget, i.e. fail open. */
+#define JUNK_NS (3600ULL * 1000000000ULL)
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__uint(key_size, 16);	/* IPv4 address, zero padded; IPv6: the /64 */
+	__type(value, __u64);
+} junk SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
@@ -395,6 +405,42 @@ static int held_expire(void *map, struct fkey *key, struct held_val *v)
 	return 0;
 }
 
+static __always_inline void junk_key(__u8 *d, const struct fkey *k, int v6)
+{
+	__builtin_memcpy(d, k->saddr, 16);
+	if (v6)
+		__builtin_memset(d + 8, 0, 8);
+}
+
+/* home and loopback clients are never listed */
+static __always_inline int private_src(const __u8 *a, int v6)
+{
+	if (v6)
+		return (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) || !a[0];	/* fc00::/7, fe80::/10, ::1 and mapped IPv4 */
+	return a[0] == 10 || a[0] == 127 || (a[0] == 192 && a[1] == 168) || (a[0] == 172 && (a[1] & 0xf0) == 16);
+}
+
+static __always_inline void junk_add(const struct fkey *k, int v6)
+{
+	__u8 a[16];
+	__u64 exp = bpf_ktime_get_ns() + JUNK_NS;
+
+	if (private_src(k->saddr, v6))
+		return;
+	junk_key(a, k, v6);
+	bpf_map_update_elem(&junk, a, &exp, BPF_ANY);
+}
+
+static __always_inline int is_junk(const struct fkey *k, int v6)
+{
+	__u8 a[16];
+	__u64 *exp;
+
+	junk_key(a, k, v6);
+	exp = bpf_map_lookup_elem(&junk, a);
+	return exp && bpf_ktime_get_ns() < *exp;
+}
+
 /* a request sock for this flow exists (a SYN cookie leaves none: a passed segment 2 would fail the cookie check and get a RST) */
 static __always_inline int reqsk(struct __sk_buff *skb, const struct fkey *k, int v6)
 {
@@ -600,6 +646,10 @@ int hostgate(struct __sk_buff *skb)
 			return 1;
 		}
 		if (skip >= plen) {
+			if (hv && is_junk(&k, v6)) {	/* the source asked for a denied name lately: no exception, stay held */
+				bump(ST_DROP_HOLD);
+				return 0;
+			}
 			if (hv)
 				hv->st = H_PASS;	/* the first retransmit of a held flow passes (the client may be waiting for an ACK of it); pend stays: the child judges the rest */
 			goto other;			/* duplicate of bytes already seen */
@@ -648,6 +698,8 @@ int hostgate(struct __sk_buff *skb)
 #else
 	r = (port == 443) ? tls(s, n) : http(s, n);
 #endif
+	if (r == ST_DROP_NAME)
+		junk_add(&k, v6);
 	if (listen && !hv) {
 		__u32 m = r == ST_PASS_TRUNC ? tget(0) : 0;
 		if (m && plen >= WIN) {

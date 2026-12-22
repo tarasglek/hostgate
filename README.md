@@ -117,11 +117,15 @@ It fails open to mode 2, never to a hang:
 
 - The **first** retransmit of an undecided segment passes and the socket is judged as in mode 2. One, because it already proves the client is
   waiting; a second would only double the client's timeout. A denied flow is marked when it is judged, so its retransmits do not get this pass.
+  **Not for junk senders:** a source (IPv4 address or IPv6 /64) that asked for a denied name in the last hour stays held (map `junk`, LRU, 16384
+  sources). It is not banned: complete and split requests for a real name are served. Private and loopback sources are never listed.
 - No request sock (SYN cookies, or it expired): not held. The kernel would answer a lone segment 2 with a RST.
 - `held` table (4096 flows, 70 s each, not an LRU) full: new flows are not held. About 60 half-sent hellos per second keep it full.
 - Bytes evicted from `pend` (256 flows), or 4096 bytes / 4 segments without a name: passes unjudged, as in mode 2.
 
-Limits: a client that sends half a hello and retransmits it, or whose segment 2 is lost, still reaches Caddy (then judged as in mode 2); mode 4
+Limits: a client that sends half a hello and retransmits it, or whose segment 2 is lost, still reaches Caddy (then judged as in mode 2) unless it is a
+junk sender. A real client that shares its address with a junk sender (carrier NAT, office) hangs if it pauses inside its first request until the
+retransmission timeout, or loses segment 2 and its probe. The list trusts the source address, which can be forged: that only removes the exception. Mode 4
 stops ordinary split hellos, not someone who aims at it. A complete first segment that the parser cannot decide (over 64 extensions before the
 name, hello continued in another TLS record) waits for one retransmit. A new connection on the same address and port within 70 s is taken for the old one if
 its sequence number lands within 64 KiB of it (1 in 65536). `enforce 0` holds nothing. The `pass_trunc` event is still logged for a held segment.
@@ -218,7 +222,7 @@ filtered: a denied name over HTTP/3 starts Caddy. Until the first list is loaded
 - Daemon integration test: `test/integration.sh bin/rb-allowlist`
 - Kernel tools: `make -C hostgate` (clang, libbpf static)
 - Kernel tests run as root in a KVM VM with the host kernel:
-  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|hold|holdlat|fsm|fsm-mutants`
+  `HOSTGATE_VM_BASE=base.cpio.gz hostgate/vm/vmrun.sh sync|matrix|e2e|trunc|ctl|reorder|hold|junk|holdlat|fsm|fsm-mutants`
   (`fsm`: model trace replay, see `hostgate/fsm/README.md`; `fsm-mutants` needs `hostgate/fsm/mutants.sh` first; `holdlat`: latency table of "Hold"; the model does not cover mode 4)
   (base = busybox, python3, curl, openssl, ss, ip initramfs; not included).
 - Socket activation (docker, bsdtar, a static Caddy with idle_exit; real systemd 257 as PID 1, Debian 13 rootfs from `hostgate/vm/sockact.Dockerfile`):
