@@ -55,24 +55,33 @@ let rec filter_r f = function
   | [] -> Ok []
   | x :: xs -> let* keep = f x in let* rest = filter_r f xs in Ok (if keep then x :: rest else rest)
 
-(* The whole name list, sorted and deduplicated. Any error means no list. *)
-let scan ~suffix ~apps ~sites =
+(* Subdirs of [apps] whose name is a valid label. *)
+let labels apps =
   let* es = entries apps in
   let* dirs = filter_r (fun e -> is_dir (Filename.concat apps e)) es in
-  let labels = List.filter (fun e ->
-    valid_label e || (warn "skipping app %S: not a valid label" e; false)) dirs in
-  let app_names = List.map (fun l -> l ^ "." ^ suffix) labels in
-  let apex = if List.mem "www" labels then [ suffix ] else [] in
+  Ok (List.filter (fun e ->
+    valid_label e || (warn "skipping app %S: not a valid label" e; false)) dirs)
+
+(* The whole name list, sorted and deduplicated. Any error means no list.
+   [lan]: further (suffix, dir) pairs, each dir with its own suffix. *)
+let scan ?(lan = []) ~suffix ~apps ~sites () =
+  let under suffix = List.map (fun l -> l ^ "." ^ suffix) in
+  let* labels' = labels apps in
+  let* lan_names = List.fold_left (fun acc (suffix, dir) ->
+    let* acc = acc in let* ls = labels dir in Ok (under suffix ls @ acc)) (Ok []) lan in
+  let app_names = under suffix labels' in
+  let apex = if List.mem "www" labels' then [ suffix ] else [] in
   let* site_names = match sites with
     | None -> Ok []
     | Some sites ->
       let* es = entries sites in
       Ok (List.filter_map (fun e ->
         match Filename.chop_suffix_opt ~suffix:".caddy" e with
+        | Some n when not (String.contains n '.') -> None (* shared config, e.g. lan.caddy *)
         | Some n when valid_host n -> Some n
         | Some _ -> warn "skipping site %S: not a valid host name" e; None
         | None -> None) es) in
-  Ok (List.sort_uniq compare (apex @ app_names @ site_names))
+  Ok (List.sort_uniq compare (apex @ app_names @ lan_names @ site_names))
 
 let render names = String.concat "" (List.map (fun n -> n ^ "\n") names)
 

@@ -32,7 +32,8 @@ rb-allowlist \
 |---|---|
 | `--suffix-from FILE` | env file holding `DOMAIN_SUFFIX=` |
 | `--app-dir DIR` | each subdir `X` allows `X.<suffix>`; `www` also allows the bare suffix |
-| `--host-dir DIR` | optional; each file name (minus `.caddy`) is a full host name |
+| `--host-dir DIR` | optional; each file name (minus `.caddy`) is a full host name; a name without a dot is ignored |
+| `--lan-dir SUFFIX=DIR` | optional, repeatable; each subdir `X` of `DIR` allows `X.SUFFIX`. For internal apps: the web server must still refuse outside clients |
 | `--list FILE` | output: sorted names, one per line, replaced atomically |
 | `--exec 'CMD ARG…'` | run after each change, in order; split on spaces, no shell |
 
@@ -130,9 +131,11 @@ stops ordinary split hellos, not someone who aims at it. A complete first segmen
 name, hello continued in another TLS record) waits for one retransmit. A new connection on the same address and port within 70 s is taken for the old one if
 its sequence number lands within 64 KiB of it (1 in 65536). `enforce 0` holds nothing. The `pass_trunc` event is still logged for a held segment.
 
-What reached the server undecided is a log scan: a stage-0 `pass_trunc` line with `"held":1` was dropped; every other one got in, with `"resent":1` if it
-was held first and then let through (retransmit, or bytes evicted):
-`journalctl -u hostgate-log -o cat --since -1d | grep '"verdict":"pass_trunc","stage":0' | grep -v '"held":1'`
+What reached the server undecided is a log scan: a stage-0 `pass_trunc` line with `"held":1` was dropped; one with `"resent":1` was held first and then let
+through (retransmit, or bytes evicted):
+`journalctl -u hostgate-log -o cat --since -1d | grep '"resent":1'`
+A line with neither passed the filter but could not be held. In mode 4 that is usually a retransmit after the kernel forgot the half-open connection
+(about a minute): it gets a reset and never reaches the server.
 There is no separate shadow mode: in mode 1, stage-1 `drop_name` events are the flows mode 4 would stop, and `pass_ok2` events are the allowed clients that would pay.
 
 Holes: mode 2 drops a segment that arrives after a hole (`drop_ooo`) and judges the in-order resend. Shadow (mode 1, or

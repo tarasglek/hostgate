@@ -4,17 +4,22 @@
    drain and rescan; publish+push only on change. Any error: one line, exit 1. *)
 open Names
 
-let usage = "rb-allowlist --suffix-from FILE --app-dir DIR [--host-dir DIR] --list FILE [--exec 'CMD ARG...']...\n\
+let usage = "rb-allowlist --suffix-from FILE --app-dir DIR [--lan-dir SUFFIX=DIR]... [--host-dir DIR] --list FILE [--exec 'CMD ARG...']...\n\
   Sink argv is split on spaces (no shell, no quoting); sinks run in order after each publish."
 
 let env = ref "/etc/default/reverse-bin" and apps = ref "/var/lib/reverse-bin/apps"
-and sites = ref None and out = ref "/run/rb-allowlist/hosts" and sinks = ref []
+and sites = ref None and lan = ref [] and out = ref "/run/rb-allowlist/hosts" and sinks = ref []
 
 let () =
   Arg.parse [
     "--suffix-from", Arg.Set_string env, "FILE env file with DOMAIN_SUFFIX=";
     "--app-dir", Arg.Set_string apps, "DIR apps dir";
     "--host-dir", Arg.String (fun s -> sites := Some s), "DIR sites.d (optional)";
+    "--lan-dir", Arg.String (fun s ->
+      match String.index_opt s '=' with
+      | Some i when valid_host (String.sub s 0 i) ->
+        lan := (String.sub s 0 i, String.sub s (i + 1) (String.length s - i - 1)) :: !lan
+      | _ -> raise (Arg.Bad (Printf.sprintf "--lan-dir %S: want SUFFIX=DIR" s))), "SUFFIX=DIR app dir with its own suffix (repeatable)";
     "--list", Arg.Set_string out, "FILE names file";
     "--exec", Arg.String (fun s ->
       sinks := List.filter (( <> ) "") (String.split_on_char ' ' s) :: !sinks), "'CMD ARG...' sink";
@@ -54,9 +59,10 @@ let () =
   Unix.set_close_on_exec fd; (* inotify 2.6 uses inotify_init without IN_CLOEXEC; sinks must not inherit it *)
   let dir_sel = Inotify.[ S_Create; S_Delete; S_Moved_from; S_Moved_to; S_Delete_self; S_Move_self; S_Onlydir ] in
   watch fd !apps dir_sel; (* arm before the first scan *)
+  List.iter (fun (_, d) -> watch fd d dir_sel) !lan;
   Option.iter (fun s -> watch fd s dir_sel) !sites;
   let rec loop last =
-    let names = ok (scan ~suffix ~apps:!apps ~sites:!sites) in
+    let names = ok (scan ~lan:!lan ~suffix ~apps:!apps ~sites:!sites ()) in
     let last = if ok (publish ~out:!out ~last names) then begin
         warn "published %d names" (List.length names); push (); Some names end
       else last in

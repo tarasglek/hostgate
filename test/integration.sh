@@ -52,6 +52,20 @@ before=$(cat "$OUT"); mv "$D/apps" "$D/apps.moved"
 stopped; expect "apps dir moved -> exit 1" "$RC" 1
 expect "file kept after move" "$(cat "$OUT")" "$before"
 
+# --- --lan-dir: a second app dir with its own suffix.
+# Intent: each dir gets only its own suffix, the lan dir is watched too, and moving an app between dirs moves its name.
+# A sites.d file without a dot (lan.caddy) is shared config, not a host name.
+setup lan; mkdir "$D/lan" "$D/apps/a" "$D/apps/logs" "$D/lan/w"; touch "$D/sites/lan.caddy"
+start --lan-dir "in.test=$D/lan"
+expect "lan initial" "$(push)" "$(printf 'a.ex.dev\nlogs.ex.dev\nw.in.test')"
+mkdir "$D/lan/new"
+expect "lan mkdir" "$(push)" "$(printf 'a.ex.dev\nlogs.ex.dev\nnew.in.test\nw.in.test')"
+rmdir "$D/apps/logs"
+expect "public name gone" "$(push)" "$(printf 'a.ex.dev\nnew.in.test\nw.in.test')"
+# Intent: losing the lan dir is fatal like the apps dir; a bad flag value is refused.
+rm -r "$D/lan"; stopped; expect "lan dir deleted -> exit 1" "$RC" 1
+start --lan-dir "$D/apps"; stopped; expect "lan-dir without suffix -> exit 2" "$RC" 2
+
 # --- Q_overflow leads to a full rescan, not a lost update or an exit.
 # A second sink blocks on a gate FIFO, so the daemon is provably not reading inotify
 # while we queue more than max_queued_events; then we open the gate.

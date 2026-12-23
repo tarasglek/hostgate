@@ -38,7 +38,7 @@ let () =
   touch "sites/blog.ex.dev.caddy";   (* duplicate of an app name *)
   touch "sites/README";
   touch "sites/Bad.caddy";
-  let scan () = scan ~suffix:"ex.dev" ~apps:(p "apps") ~sites:(Some (p "sites")) in
+  let scan () = scan ~suffix:"ex.dev" ~apps:(p "apps") ~sites:(Some (p "sites")) () in
   (* Intent: dirs (incl. symlinked dirs) with valid labels, apex via www, sites.d names,
      sorted+deduped; files, dangling links, invalid labels and non-.caddy files skipped. *)
   check "scan" (get (scan ()) = [ "blog.ex.dev"; "ex.dev"; "ha.example.net"; "linked.ex.dev"; "www.ex.dev" ]);
@@ -46,10 +46,10 @@ let () =
   Unix.rmdir (p "apps/www");
   check "no apex" (not (List.mem "ex.dev" (get (scan ()))));
   (* Intent: an empty apps dir is a valid (empty) list. *)
-  check "empty" (get (Names.scan ~suffix:"ex.dev" ~apps:(p "elsewhere") ~sites:None) = []);
+  check "empty" (get (Names.scan ~suffix:"ex.dev" ~apps:(p "elsewhere") ~sites:None ()) = []);
   (* Intent: missing apps dir is an error, not an empty list. *)
-  check "missing apps" (Result.is_error (Names.scan ~suffix:"ex.dev" ~apps:(p "nope") ~sites:None));
-  check "missing sites" (Result.is_error (Names.scan ~suffix:"ex.dev" ~apps:(p "apps") ~sites:(Some (p "nope"))));
+  check "missing apps" (Result.is_error (Names.scan ~suffix:"ex.dev" ~apps:(p "nope") ~sites:None ()));
+  check "missing sites" (Result.is_error (Names.scan ~suffix:"ex.dev" ~apps:(p "apps") ~sites:(Some (p "nope")) ()));
   (* Intent: a stat error other than ENOENT (here EACCES) fails the scan instead of dropping the name. *)
   if Unix.getuid () <> 0 then begin
     mkdir "locked/d"; Unix.chmod (p "locked") 0;
